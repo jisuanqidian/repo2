@@ -1,0 +1,348 @@
+// ================================================================
+// Parameterized ICG clock behavior checker interface with 5 assertion types.
+// ================================================================
+// Type1 MustON
+//
+// A1: dut_icg_en must be continuously high throughout must_on_window.
+//     Checked from golden rising edge; $past ensures icg_en was already
+//     high EN_TO_CLK_DELAY cycles before golden rose.
+//
+// A2: After must_on_golden falls, dut_icg_en must fall within
+//     MUST_ON_CLOSE_DELAY cycles.
+// ================================================================
+// Type2 MustOFF
+//
+// A3: dut_icg_en must be continuously low throughout must_off_window.
+// ================================================================
+// Type3 LimitedBurst
+//
+// A4: Within the close window (limited_on_close_golden high),
+//     dut_icg_en may pulse high but must return low within
+//     LIMITED_ON_BURST_MAX consecutive cycles.
+// ================================================================
+// Type4 KeySignal
+//
+// A5: When key_signal is high, dut_icg_en must have been high
+//     EN_TO_CLK_DELAY cycles earlier, ensuring the gated clock
+//     has already propagated to the logic before it is needed.
+// ================================================================
+// Type5 ICG BYPASS
+//
+// A6: When icg_bypass is high, dut_icg_en must be high in BYPASS_DELAY
+//     cycles until icg_bypass is set to low, 
+// ================================================================
+//
+// Golden signal input (each type independent, choose pulse or level):
+//   pulse_start  rising edge = window start
+//   pulse_end    rising edge = window end
+//   level        directly represents the window
+//   If unconnected, keep default value(will not assert); both connected = OR merge
+// ================================================================
+
+import uvm_pkg::*;
+
+interface icg_clk_checker_if #(
+    // Type1: max cycles dut_icg_en must fall after golden falls
+    parameter MUST_ON_CLOSE_DELAY  = 10,
+    // Type1: max cycles dut_icg_en must rise after golden rises
+    parameter MUST_ON_OPEN_DELAY   = 0,
+    // Type2: max cycles dut_icg_en must fall after golden falls
+    parameter MUST_OFF_CLOSE_DELAY = 0,
+    // Type3: max consecutive cycles dut_icg_en may be high in close window
+    parameter LIMITED_ON_BURST_MAX = 10,
+    // Type4: max cycles from dut_icg_en rising to gclk appearing (async ICG)
+    parameter EN_TO_CLK_DELAY      = 2,
+    // Type4: number of single signals to be checked
+    parameter KEY_SIGNAL_NUM       = 1,
+    // Type5: max cycles dut_icg_en must rise after icg_bypass rises
+    parameter BYPASS_DELAY         = 0,
+    // Checked signal name, selective
+    parameter string name          = "icg_checker"
+)(
+    input aon_clk,
+    input rst_n
+);
+
+    localparam ASSERT_TOTAL = 6;
+
+    // ---------------------------------------------------------------
+    // DUT signals
+    // ---------------------------------------------------------------
+    logic dut_icg_en ;  // DUT ICG enable input (primary check target)
+    logic icg_bypass ;  // DUT ICG
+
+    // ---------------------------------------------------------------
+    // Type1 MustON inputs
+    // ---------------------------------------------------------------
+    logic must_on_pulse_start       ;  // pulse: golden window start
+    logic must_on_pulse_end         ;  // pulse: golden window end
+    logic must_on_level             ;  // level: golden window, high active
+
+    // ---------------------------------------------------------------
+    // Type2 MustOFF inputs
+    // ---------------------------------------------------------------
+    logic must_off_pulse_start       ;
+    logic must_off_pulse_end         ;
+    logic must_off_level             ;  // level: golden window, low active
+
+    // ---------------------------------------------------------------
+    // Type3 LimitedBurst inputs
+    // ---------------------------------------------------------------
+    logic limited_on_pulse_start       ;
+    logic limited_on_pulse_end         ;
+    logic limited_on_level             ;  // level: close window, low active
+
+    // ---------------------------------------------------------------
+    // Type4 KeySignal inputs
+    // ---------------------------------------------------------------
+    logic [KEY_SIGNAL_NUM-1:0] key_signal;  // clock must be present when high
+
+    // Dynamic control, all assertion checking will be disabled when this signal is asserted (set to 1).
+    bit disable_all_assertion;
+    // Static control bitmap, applied once at reset release
+    bit [ASSERT_TOTAL-1:0] assert_off;
+    // Make BYPASS check valid only at first cycle
+    bit bypass_chkon;
+
+    // ================================================================
+    // Pulse-to-level latch (one per type)
+    // Set on pulse_start rising edge, clear on pulse_end rising edge
+    // ================================================================
+    logic must_on_latch = 0;
+    logic must_off_latch = 0;
+    logic limited_on_latch = 0;
+
+    // Function-control golden signal, do not use these signals directly
+    logic manual_must_on_start  = 0;
+    logic manual_must_on_end    = 0;
+    logic manual_must_off_start = 0;
+    logic manual_must_off_end   = 0;
+    logic manual_limited_start  = 0;
+    logic manual_limited_end    = 0;
+
+    // Maximum allowed clk-on cycles during limited_on stage
+    int max_clkon_cycle = 100;
+    int limited_on_clkon_cycle;
+
+    function void disable_assertion();
+        $assertkill(0);
+        $assertoff(0);
+        `uvm_info("ICG CHECKER",$sformatf("%s: all assertion disabled",name),UVM_LOW)
+    endfunction : disable_assertion
+
+    function void enable_assertion();
+        for(int i=0;i<ASSERT_TOTAL;i++) begin
+            if(!assert_off[i]) begin
+                case(i)
+                    0: $asserton(0,a_must_on);
+                    1: $asserton(0,a_must_on_close_in_time);
+                    2: $asserton(0,a_must_off);
+                    3: $asserton(0,a_limited_on_limited_burst);
+                    4: $asserton(0,a_key_signal_en_ready);
+                    5: $asserton(0,a_icg_bypass_on);
+                endcase
+            end
+        end
+        `uvm_info("ICG CHECKER",$sformatf("%s: all assertion enabled",name),UVM_LOW)
+    endfunction : enable_assertion
+
+    always@(posedge disable_all_assertion) begin
+        disable_assertion();
+    end
+
+    always@(negedge disable_all_assertion) begin
+        enable_assertion();
+    end
+
+    // Pull HIGH / LOW must_on golden
+    function bit pull_up_must_on_assert();
+        if(disable_all_assertion || assert_off[1:0] == 'b11) begin
+            `uvm_warning("ICG CHECKER",$sformatf("%s: must on assert is disabled, cannot be pulled up",name))
+            return 0;
+        end
+        manual_must_on_start = 1;
+        manual_must_on_end   = 0;
+        return 1;
+    endfunction : pull_up_must_on_assert
+
+    function bit pull_down_must_on_assert();
+        manual_must_on_start = 0;
+        manual_must_on_end   = 1;
+    endfunction : pull_down_must_on_assert
+
+    // Pull HIGH / LOW must_off golden
+    function bit pull_up_must_off_assert();
+        if(disable_all_assertion || assert_off[2]) begin
+            `uvm_warning("ICG CHECKER",$sformatf("%s: must off assert is disabled, cannot be pulled up",name))
+            return 0;
+        end
+        manual_must_off_start = 1;
+        manual_must_off_end   = 0;
+        return 1;
+    endfunction : pull_up_must_off_assert
+
+    function bit pull_down_must_off_assert();
+        manual_must_off_start = 0;
+        manual_must_off_end   = 1;
+    endfunction : pull_down_must_off_assert
+
+    // Pull HIGH / LOW limited_on golden
+    function bit pull_up_limited_assert();
+        if(disable_all_assertion || assert_off[3]) begin
+            `uvm_warning("ICG CHECKER",$sformatf("%s: limited on assert is disabled, cannot be pulled up",name))
+            return 0;
+        end
+        manual_limited_start = 1;
+        manual_limited_end   = 0;
+        return 1;
+    endfunction : pull_up_limited_assert
+
+    function bit pull_down_limited_assert();
+        manual_limited_start = 0;
+        manual_limited_end   = 1;
+    endfunction : pull_down_limited_assert
+
+    // Release function forced golden
+    function void release_manual();
+        manual_must_on_start  = 0;
+        manual_must_on_end    = 0;
+        manual_must_off_start = 0;
+        manual_must_off_end   = 0;
+        manual_limited_start  = 0;
+        manual_limited_end    = 0;
+    endfunction : release_manual
+
+    function void reset();
+        enable_assertion();
+        release_manual();
+        must_on_latch = 0;
+        must_off_latch = 0;
+        limited_on_latch = 0;
+        bypass_chkon = 0;
+        limited_on_clkon_cycle = 0;
+    endfunction : reset
+
+    always@(posedge aon_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            must_on_latch    <= 1'b0;
+            must_off_latch   <= 1'b0;
+            limited_on_latch <= 1'b0;
+        end else begin
+            if ($rose(must_on_pulse_start))    must_on_latch    <= 1'b1;
+            if ($rose(must_on_pulse_end))      must_on_latch    <= 1'b0;
+            if ($rose(must_off_pulse_start))   must_off_latch   <= 1'b1;
+            if ($rose(must_off_pulse_end))     must_off_latch   <= 1'b0;
+            if ($rose(limited_on_pulse_start)) limited_on_latch <= 1'b1;
+            if ($rose(limited_on_pulse_end))   limited_on_latch <= 1'b0;
+        end
+    end
+
+    // Final golden windows: level OR latch, unified to high-active
+    wire must_on_golden          = ( ($isunknown(must_on_level   ) ? 0 : must_on_level   ) | must_on_latch    | manual_must_on_start ) & !manual_must_on_end ;
+    wire must_off_golden         = (~($isunknown(must_off_level  ) ? 1 : must_off_level  ) | must_off_latch   | manual_must_off_start) & !manual_must_off_end;
+    wire limited_on_close_golden = (~($isunknown(limited_on_level) ? 1 : limited_on_level) | limited_on_latch | manual_limited_start ) & !manual_limited_end ;
+
+    // Type1 MustON
+    property p_must_on;
+        @(posedge aon_clk) disable iff (!rst_n || icg_bypass == 'b1)
+        $rose(must_on_golden) |-> ##[0:MUST_ON_OPEN_DELAY] ($past(dut_icg_en === 1, EN_TO_CLK_DELAY) throughout ($fell(must_on_golden) [->1]));
+    endproperty : p_must_on
+
+    a_must_on : assert property(p_must_on)
+    else `uvm_error("ICG MUST ON",$sformatf("%s A1 FAIL: dut_icg_en not continuously high during golden on",name))
+
+    property p_must_on_close_in_time;
+        @(posedge aon_clk) disable iff (!rst_n || icg_bypass == 'b1)
+        $fell(must_on_golden) |-> ##[0:MUST_ON_CLOSE_DELAY] (dut_icg_en === 0);
+    endproperty : p_must_on_close_in_time
+
+    a_must_on_close_in_time : assert property(p_must_on_close_in_time)
+    else `uvm_error("ICG MUST ON",$sformatf("%s A2 FAIL: dut_icg_en not low within %0d cycles after golden fell",name,MUST_ON_CLOSE_DELAY))
+
+    // Type2 MustOFF
+    property p_must_off;
+        @(posedge aon_clk) disable iff (!rst_n || icg_bypass == 'b1)
+        //$rose(must_off_golden) |-> ##[0:MUST_OFF_CLOSE_DELAY] ((dut_icg_en === 0) until ($fell(must_off_golden) [->1]));
+        $rose(must_off_golden) |-> first_match(##[0:MUST_OFF_CLOSE_DELAY] (dut_icg_en===0)) ##0 (dut_icg_en===0)[*0:$] ##1 $fell(must_off_golden);
+    endproperty : p_must_off
+
+    a_must_off : assert property(p_must_off)
+    else `uvm_error("ICG MUST OFF",$sformatf("%s A1 FAIL: dut_icg_en not continuously low during golden off",name))
+
+    // Type3 LimitedBurst On
+    property p_limited_on_limited_burst;
+        @(posedge aon_clk) disable iff (!rst_n || icg_bypass == 'b1)
+        (limited_on_close_golden && dut_icg_en) |-> (dut_icg_en === 1) [*1:LIMITED_ON_BURST_MAX] ##1 (dut_icg_en === 0);
+    endproperty : p_limited_on_limited_burst
+
+    a_limited_on_limited_burst : assert property(p_limited_on_limited_burst)
+    else `uvm_error("ICG LIMITED ON",$sformatf("%s A1 FAIL: dut_icg_en burst >%0d cycles in close window",name,LIMITED_ON_BURST_MAX))
+
+    always@(posedge aon_clk or negedge rst_n) begin
+        if(!rst_n) begin
+            limited_on_clkon_cycle = 0;
+        end
+        else if(!limited_on_close_golden) begin
+            limited_on_clkon_cycle = 0;
+        end
+        else if(limited_on_close_golden && dut_icg_en) begin
+            limited_on_clkon_cycle++;
+            if(limited_on_clkon_cycle > max_clkon_cycle) begin
+                `uvm_error("ICG LIMITED ON",$sformatf("%s clk on cycles is over max allowed cycles during a limited_on period, max_clkon_cycle: %d",name,max_clkon_cycle))
+                limited_on_clkon_cycle = 0;
+            end
+        end
+    end
+
+    // Type4 KeySignal
+    property p_key_signal_en_ready;
+        @(posedge aon_clk) disable iff (!rst_n || icg_bypass == 'b1)
+        |key_signal |-> $past(dut_icg_en === 1, EN_TO_CLK_DELAY);
+    endproperty : p_key_signal_en_ready
+
+    a_key_signal_en_ready : assert property(p_key_signal_en_ready)
+    else `uvm_error("ICG KEY SIGNAL",$sformatf("%s A1 FAIL: key_signal active but dut_icg_en was 0 %0d cycles ago",name, EN_TO_CLK_DELAY))
+
+    // Type5 ICG_BYPASS
+    always@(posedge aon_clk) begin
+        if($past(icg_bypass,1)) begin
+            bypass_chkon = 0;
+        end
+        else if(icg_bypass == 0) begin
+            bypass_chkon = 1;
+        end
+    end
+    property p_icg_bypass_on;
+        @(posedge aon_clk) disable iff (!rst_n)
+        (icg_bypass === 'b1 && bypass_chkon) |-> first_match(##[0:BYPASS_DELAY] dut_icg_en==='b1) ##0 (dut_icg_en==='b1)[*0:$] ##1 (icg_bypass===0);
+    endproperty : p_icg_bypass_on
+
+    a_icg_bypass_on : assert property(p_icg_bypass_on)
+    else `uvm_error("ICG BYPASS",$sformatf("%s A5 FAIL: dut_icg_en is not high when clk gating is bypass",name))
+
+    initial begin
+        wait(rst_n === 0);
+        for(int i=0;i<ASSERT_TOTAL;i++) begin
+            if(assert_off[i]) begin
+                case(i)
+                    0: $assertoff(0,a_must_on);
+                    1: $assertoff(0,a_must_on_close_in_time);
+                    2: $assertoff(0,a_must_off);
+                    3: $assertoff(0,a_limited_on_limited_burst);
+                    4: $assertoff(0,a_key_signal_en_ready);
+                    5: $assertoff(0,a_icg_bypass_on);
+                endcase
+            end
+        end
+    end
+
+    `ifdef FCOV_ON
+        c_must_on : cover property(p_must_on);
+        c_must_on_close_in_time : cover property(p_must_on_close_in_time);
+        c_must_off : cover property(p_must_off);
+        c_limited_on_limited_burst : cover property(p_limited_on_limited_burst);
+        c_key_signal_en_ready : cover property(p_key_signal_en_ready);
+        c_icg_bypass_on : cover property(p_icg_bypass_on);
+    `endif //FCOV_ON
+
+endinterface : icg_clk_checker_if
