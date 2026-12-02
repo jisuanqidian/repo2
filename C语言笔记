@@ -1,0 +1,1228 @@
+SoC 验证 C 语言实践笔记
+EX01 寄存器访问原语与冒烟用例
+知识讲解 / 完整标准答案 / 思考题解答 / 失分复盘
+ 
+SoC 验证 C 语言实践笔记
+本文整理自 EX01（寄存器访问原语与冒烟用例）练习的全过程，包含知识讲解、完整标准答案与错误复盘。所有代码均为裸机环境（无操作系统、无标准库）下的写法。
+第一部分 C 语言核心知识点
+1.1 宏参数必须无条件加括号
+宏是文本替换，不是函数调用。参数被原样插入宏体后，与周围的运算符重新结合，结合的结果由运算符优先级决定，而不是由你的意图决定。
+错误写法：
+#define FIELD_GET(val, msb, lsb) ((val & MASK(msb,lsb)) >> (lsb))
+调用 FIELD_GET(a|b, 7, 4) 展开后得到 a|b & MASK(7,4)。按 C 的优先级，& 高于 |，实际计算的是 a | (b & MASK(7,4))，与期望的 (a|b) & MASK(7,4) 完全不同。
+正确写法是给每个参数加括号：
+#define FIELD_GET(val, msb, lsb) (((uint32_t)(val) & MASK((msb),(lsb))) >> (lsb))
+关键认识：不要去判断"这个参数看起来像个值，应该不用加括号"。判断本身会出错，而且出错时往往不报编译错误，只是结果不对。规则应当是无条件的——没有判断的机会，就没有判断出错的机会。
+实际练习中最典型的失误正是这种：对 msb 和 lsb 加了括号，对 val 漏了。不是不知道规则，是在那一刻做了一次判断，判断错了。
+一个容易误判的情形：把宏参数标识符传给另一个宏时，如 MASK(msb, lsb) 写成 MASK((msb),(lsb))，这里的括号不是必须的，因为 MASK 内部会自己保护。但加上也无害，保持无条件的习惯更安全。
+1.2 宏体整体也要加括号
+参数括号防的是"参数内部被撕开"，整体括号防的是"宏体被外部撕开"。
+#define SRAM_END  SRAM_BASE + 0x10000
+SRAM_END >> 2     /* 展开为 SRAM_BASE + (0x10000 >> 2)，错 */
+判断标准很简单：宏体里只要出现二元运算符，整体括号就是必需的。
+单个字面量的宏（如 #define A 0x100）在语法上不需要整体括号，因为字面量是一个不可分割的 token，任何运算符都撕不开它。但仍建议加，理由是防改动：
+#define SRAM_TOP 0x20010000u            /* 今天：单字面量，括号可省 */
+#define SRAM_TOP SRAM_BASE + SRAM_SIZE  /* 明天：有人改成这样 */
+第二行一出现，缺的括号立刻变成 bug，而改它的人心里想的是"我只是换了个等价写法"，不会回头检查括号。
+一个真实案例：地址宏写成
+#define SYSCTRL_CFG SYSCTRL_BASE+SYSCTRL_CFG_OFS
+缺整体括号，于是 hal.c 里的 *(volatile uint32_t *)SYSCTRL_CFG 展开成 (*(volatile uint32_t *)0x40000000) + 0x1C——先读了 ID 寄存器，再把读到的值加上 0x1C。不报任何错，结果全错，而且错得像"RTL 返回了奇怪的值"。
+1.3 类型转换不等于括号
+把 cast 当括号用是常见误解：
+#define BIT(n) (uint32_t)(1<<(n))
+这个宏有两个独立的问题。
+第一，cast 的位置错了。cast 在最外层意味着 1<<(n) 先在 int 类型里完成计算，cast 只是事后搬运一个已经算完的结果。如果那次计算是未定义行为，cast 救不了。正确的位置是在被移位的操作数上：
+#define BIT(n) ((uint32_t)1 << (n))
+这样 1 在移位之前就已经是 uint32_t 类型，整个移位在无符号域内进行。
+第二，cast 不提供括号的保护作用。cast 的优先级低于后缀运算符，所以：
+sizeof (uint32_t)(1<<0)      /* 语法错误 */
+sizeof ((uint32_t)(1<<0))    /* 加了外层括号才对 */
+补充一点：带 cast 的宏不能用在 #if 里，但原因与括号无关。预处理阶段没有"类型"这个概念，uint32_t 作为一个未定义的标识符会被替换成 0，整个表达式随之崩坏。这是 cast 的固有限制，加括号也救不了。
+1.4 字面量的类型与 u 后缀
+十六进制字面量的类型由其数值大小决定，依次尝试 int、unsigned int、long、unsigned long，取第一个能容纳它的。在 32 位 int 的平台上：
+0x40000000    类型是 int          （小于 INT_MAX）
+0xF0000000    类型是 unsigned int （超过 INT_MAX）
+0x5A5A5A5A    类型是 int
+0xDEADDEAD    类型是 unsigned int
+于是同一组地址常量里，符号性是不一致的。把它们混在一个比较或运算中，会触发 -Wsign-compare 警告，在 -Werror 下直接编译失败。统一加 u 后缀即可消除这个隐患。
+关于 u 后缀的冗余问题：如果已经写了 (uint32_t) 这个 cast，那么再写 u 是冗余的，因为 cast 已经把类型定下来了。反过来，如果只写 u 后缀不写 cast，在 32 位 int 平台上 unsigned int 就等于 uint32_t，也足够了。两者择一即可，真正起作用的是"让类型变成无符号"这件事本身。
+需要注意 cast 并非永远冗余。在 int 为 16 位的平台上，0x20000000u 的类型会是 unsigned long，不是 32 位。如果代码要跨这类平台，cast 就有意义了。
+1.5 有符号左移溢出是未定义行为
+1 << 31
+1 的类型是 int，INT_MAX 是 0x7FFFFFFF，而 1<<31 的数学值是 0x80000000，超出了 int 的表示范围。按 C 标准，有符号整数的左移如果结果无法用该类型表示，行为未定义。
+未定义行为的危险在于它不是"得到一个错误的值"，而是"编译器可以做任何事"。实践中 gcc 在 -O0 下往往碰巧给出期望的结果，-O2 下可能基于"UB 不会发生"的假设做出激进优化，而 -fsanitize=undefined 会把它报出来。也就是说，这类错误在调试构建下看不出来，在发布构建下才发作。
+正确做法是把被移位的操作数提到无符号：
+((uint32_t)1 << (n))
+或者在需要 64 位中间结果时提到 64 位：
+#define MASK(msb, lsb) ((uint32_t)(((1ULL << FIELD_WIDTH((msb),(lsb))) - 1ULL) << (lsb)))
+这里用 1ULL 的理由是：MASK(31,0) 需要计算 1<<32，这在 32 位类型里是 UB（移位量等于类型宽度本身就是 UB），提到 64 位后 1ULL<<32 完全合法，减一得到 0xFFFFFFFF，再 cast 回 uint32_t。这是 MASK 这个宏唯一的技巧点，也是验收项第 7 条专门考察的内容。
+1.6 无符号减法与计数器回绕
+判断"从某个时刻起是否已经过去了 N 个周期"，直觉写法是：
+if (now > last + timeout)      /* 错 */
+当 last + timeout 超出 32 位时会回绕成一个很小的数，条件立刻成立，或者永远不成立，取决于具体数值。
+正确写法是先做减法：
+if (now - last >= timeout)     /* 对 */
+理由在于无符号算术在 C 标准里是模 2^32 运算，有明确定义，不是未定义行为。now - last 在回绕情况下仍然等于真实流逝的周期数（只要流逝量本身不超过 2^32）。
+举例：last = 0xFFFFFFF0，now = 0x00000010，则 now - last = 0x20 = 32，正是真实流逝量。
+这是 delay_cycles 和 poll_until 两个函数的核心正确性要求（验收项第 17 条）。
+1.7 字符串化运算符 #
+字符串化运算符只能在宏定义中使用，作用是把参数的实参原文转换成字符串字面量。
+#define CHECK32(addr, expect) \
+    _check32(#addr, __FILE__, __LINE__, (addr), (expect))
+
+CHECK32(SYSCTRL_ID, SYSCTRL_ID_EXP);
+展开后：
+_check32("SYSCTRL_ID", "tc_smoke.c", 42, SYSCTRL_ID, SYSCTRL_ID_EXP);
+注意 addr 在宏体里出现了两次，用途完全不同。#addr 产出字符串 "SYSCTRL_ID"，是给人看的，打在日志里；(addr) 保持为真实表达式，是给机器算的，参与地址计算。一个参数，两种身份。
+注意它不会先展开宏再字符串化。它拿到的是源码中写下的那串字符，拿完就停。所以得到的是 "SYSCTRL_ID"，而不是 "SYSCTRL_BASE+SYSCTRL_ID_OFS"，也不是 "0x40000000"。对日志而言这正是想要的效果。
+如果确实需要先展开再字符串化，需要套两层宏：
+#define STR(x)  #x
+#define XSTR(x) STR(x)
+原理是 XSTR 的参数在传给 STR 之前会经历一次正常的宏展开。本题不需要这个技巧。
+1.8 粘接运算符 ##
+粘接运算符把左右两个 token 拼成一个新 token，常用于生成标识符。
+#define STATIC_ASSERT(cond, tag) \
+    typedef char __static_assert_##tag[(cond) ? 1 : -1]
+
+STATIC_ASSERT(sizeof(uint32_t) == 4, uint32_is_4_bytes);
+展开后得到 typedef char __static_assert_uint32_is_4_bytes[1]，条件为真时是一个合法的 typedef；条件为假时数组维度变成 -1，C 不允许负数维度，编译器报错。tag 参数的作用是让多次使用该宏时生成的 typedef 名字不冲突。
+区别记忆：# 产出字符串，## 产出标识符。
+1.9 多语句宏与 do-while(0)
+判断标准：看宏体里有没有分号。
+宏体是单个表达式（哪怕用反斜杠续了五行）的，不需要 do-while 包裹。四个 CHECK 宏都属于这一类，它们的宏体是一个函数调用：
+#define CHECK_FIELD(addr, msb, lsb, expect) \
+    _check_field(#addr, __FILE__, __LINE__, (addr), (msb), (lsb), (expect))
+用反斜杠续行纯粹是排版需要，与"多语句宏"是两码事。
+宏体是多条语句的，必须用 do { ... } while (0) 包裹：
+#define COMPILER_BARRIER() do { __asm__ __volatile__ ("" : : : "memory"); } while (0)
+理由是裸的大括号块会在 if/else 的单语句上下文中破坏语法结构：
+if (x) FOO(); else bar();      /* FOO 若是裸大括号块，else 会失去配对的 if */
+do-while(0) 让整个块在语法上成为一条可以接分号的语句，解决这个问题（验收项第 11 条）。
+两个相关细节：宏体末尾不要带分号，分号由调用点书写；宏内部不要写 return 语句（验收项第 13 条），因为调用者无法预期一个"看起来像函数调用"的东西会让当前函数返回。
+1.10 为什么 CHECK 必须是宏
+这是本题中宏与函数的分界线，理由只有一个：__FILE__ 和 __LINE__ 必须在调用现场展开。
+如果把取行号的动作写在 _check32 的函数体内，拿到的永远是 test_check.c 里那一行的行号，对定位失败点毫无用处。只有写在宏里，展开才发生在调用点，拿到的才是用例文件的行号。
+代价有三条：宏没有类型检查，参数类型错了不会在调用点报错；宏不能像函数那样取地址、作为回调传递；宏展开后的代码在每个调用点各有一份，体积略大。
+标准库的 assert 用的是同一个机制，这就是它能打印出 Assertion 'ptr != NULL' failed 的原因。
+1.11 volatile 的作用与边界
+volatile 告诉编译器：这个对象的值可能在程序控制流之外发生改变，因此每次源码里写了访问，就必须真的产生一次访问，不许缓存、不许合并、不许删除。
+对内存映射寄存器，这是必需的。缺了它会发生三类问题：
+读被提出循环之外。这是最致命的一种：
+while ((read32(addr) & mask) != expect) { ... }
+如果 read32 内部没有 volatile，编译器看到读的是普通内存、循环体内没人修改它，就把这次读提到循环外只做一次，循环体退化成死循环。仿真表现为卡住，而第一反应往往是去怀疑 RTL。
+连续写被合并。对同一地址连续写两个不同的值，编译器可能认为前一个写"没有被读到过"，直接删掉。但对硬件来说，那次写可能触发了一个动作。
+读写顺序被重排。编译器在它认为无依赖的访问之间可以自由调序。
+正确写法：
+void write32(uint32_t addr, uint32_t val)
+{
+    *(volatile uint32_t *)addr = val;
+}
+
+uint32_t read32(uint32_t addr)
+{
+    return *(volatile uint32_t *)addr;
+}
+volatile 管不住的事同样要清楚：
+它只保证 volatile 访问之间的相对顺序，不保证 volatile 访问与普通变量访问之间的顺序。
+它完全不约束 CPU 的乱序执行和写缓冲。硬件层面的顺序要靠内存屏障指令（DMB/DSB 之类），volatile 只是编译器层面的约束。
+它不保证原子性。volatile 的读-改-写仍然是三个独立操作，中间可以被中断打断。
+COMPILER_BARRIER 补的是第一个缺口：
+#define COMPILER_BARRIER() do { __asm__ __volatile__ ("" : : : "memory"); } while (0)
+空汇编语句加 "memory" clobber，告诉编译器"这里可能修改了任何内存"，于是它不敢把跨越这一点的访问调序。注意它只约束编译器，不生成任何指令，对 CPU 乱序无效。
+1.12 一次检查只读一次
+这是从 volatile 延伸出的实践规则。下面这段代码有一个隐蔽的 bug：
+if (read32(addr) != expect) {
+    log(..., read32(addr), expect);     /* 第二次读 */
+}
+对硬件寄存器，两次读就是两次真实的总线访问，中间可能发生任何事：
+状态寄存器、周期计数器、FIFO 深度的值在两次读之间会变化；
+W1C 或读清类型的寄存器，第一次读可能已经把状态清掉了；
+结果是日志里打印的值与参与判定的值不是同一个。实际现象是"日志显示读到的正好是期望值，但判定为失败"，这种矛盾的日志几乎无法追查。
+正确做法是读一次存入局部变量，之后比较和打印都用它：
+uint32_t actual = read32(addr);
+if (actual != expect) { log(..., actual, expect); }
+一个例外：诊断性的额外读是可以的，只要它不参与判定。例如 _check_poll 超时之后再读一次当前值打进日志，这次读只用于告诉人"卡在什么状态上"，与超时判定无关。
+1.13 裸机环境的限制
+没有 printf。日志只能靠逐字符输出的原语自己拼。sim_puts 的原型是 void sim_puts(const char *s)，只收一个参数，给它传格式串和可变参数会直接编译失败（too many arguments to function）。即使参数个数侥幸对上，% 占位符也不会被任何人解析，打出来就是字面的 %s 和 %d。
+禁止使用 / 和 %。目标核可能没有硬件除法器，这两个运算符会被编译成对 libgcc 中 __udivsi3 和 __umodsi3 的函数调用。裸机工程通常不链接 libgcc，结果是 undefined reference。即使链接了，一次除法也可能引入数百字节代码和数十周期开销。
+注意 ARRAY_SIZE 里的除法不受这条限制约束：
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+两个 sizeof 都是编译期常量，这个除法在编译期就被折叠成一个立即数，运行时不存在任何除法指令。
+局部数组必须给出维度。char s[]; 这种写法只在函数参数和带初始化器的定义中合法，作为局部变量定义会报 array size missing。
+不能依赖标准库的任何部分，包括 memcpy、strlen 这类看起来很基础的函数。
+1.14 查表优于一长串平行 case
+switch (d) {
+case 0: return '0';
+case 1: return '1';
+...
+case 15: return 'f';
+}
+十六个分支，每个分支只有一句，本质上是一次映射。用一个字符串常量加一次下标即可：
+static const char digits[] = "0123456789abcdef";
+return digits[d & 0xFu];
+理由不只是短。case 越多，漏写或写错某一支的面越大，而代码审查时没有人会逐行核对十六个分支——它们看起来太整齐了，眼睛会直接滑过去。表的形式把"十六次机会出错"压缩成"一次机会出错"，而且那一次错误（字符串写错）在任何一次运行中都会立刻暴露。
+识别信号：看到一长串平行的 case 且每支只有一句，基本都能换成表。
+第二部分 除法专题
+这部分源自"为什么规范禁止 / 和 %"这个问题的展开，涉及编译器优化、处理器微架构与硬件取舍，值得单独成章。
+2.1 除法在硬件上有多贵
+除法器的面积和延迟都远高于乘法器，而且它难以流水化，所以几乎所有实现都是非流水的多周期单元——一条除法占住它，后面的除法只能排队。
+典型数据（Intel Skylake）：
+IMUL r32      延迟 3 周期    吞吐倒数 1
+DIV  r32      延迟约 26 周期  吞吐倒数约 6
+DIV  r64      延迟 35-90 周期 吞吐倒数 21-83
+DIVSD（双精度）延迟 13-14 周期 吞吐倒数 4
+Ice Lake 之后换用了基数更高的 radix-16 除法器，64 位除法降到 18 周期左右且基本不随数据波动。这个改进幅度本身就说明除法单元在那之前确实是短板。
+面积对比：
+32 位 radix-4 除法器（非流水）    约 8k-15k 门
+32x32->64 乘法器（Wallace tree）  约 15k-25k 门
+乘法器看起来更大，但关键在于乘法器本来就存在——任何通用核都要支持乘法。所以用乘法替代除法的边际面积成本是零，而省掉除法器是净省 8k 到 15k 门。
+2.2 哪些处理器没有除法器
+有除法器的：x86 全系（从 8086 的 DIV/IDIV 开始就有），ARM Cortex-A/R 多数型号，Cortex-M3/M4/M7/M33（SDIV/UDIV），RISC-V 带 M 扩展的实现。
+没有的：
+Cortex-M0/M0+/M1，无除法指令，全靠 __aeabi_uidiv 软件实现。这类核现在仍在大量出货，蓝牙 SoC、传感器 hub、各种控制器里到处都是。
+Cortex-A8，这是个反直觉的例子——它跑 Linux、带 NEON，但 ARM 态确实没有整数除法指令。正因如此，ARMv7-A 上的编译器默认不敢发 UDIV。
+RV32I 或 RV32E 不带 M 扩展。M 是可选扩展，PicoRV32、SERV 这类小核默认不带。
+AVR、8051 等 8 位 MCU。
+2.3 魔数乘法
+这是编译器在 -O2 下对常数除法实际采用的优化。
+原理是把 n/d 改写成 n * (1/d)，再用定点数表示 1/d：
+1/d 约等于 M / 2^s，其中 M = ceil(2^s / d)
+于是 n/d 约等于 (n * M) >> s
+右边只有一次乘法和一次移位。关键在于选对 s，使这个近似对全部 32 位输入都与真除法逐位相同，包括向下取整的行为。
+以 /3 为例：
+M = 0xAAAAAAAB, s = 33
+n / 3 == mulhi(n, 0xAAAAAAAB) >> 1
+其中 mulhi(a,b) 指 32x32->64 位乘法取高 32 位，即 (uint32_t)(((uint64_t)a * b) >> 32)。>>32 与 >>1 合起来就是 >>33。
+验证几个边界：n=2 得 0，n=3 得 1，n=6 得 2，n=0xFFFFFFFF 得 1431655765，与真除法全部一致。
+/7 的参数是 M = 0x92492493, s = 34。
+对任意 d 不需要手推，两个办法：在 godbolt 上写 unsigned f(unsigned n){return n/13;} 开 -O2，汇编里的立即数就是魔数；或者用 Hacker's Delight 第 10 章的 magicu 算法生成。
+注意有些 d 需要额外的加法修正（当 M 超出 32 位时要降 s 并补一次加法，还要防中间溢出），生成算法会处理这些情况，手推容易出错。
+求余数不需要再做除法：r = n - q * d，一次乘一次减即可。
+2.4 魔数能现场算，但单次使用是净亏
+这是最容易误解的一点。magicu 算法的核心：
+nc = -1 - (-d) % d;          /* 取模 */
+q1 = 0x80000000u / nc;       /* 除法 */
+q2 = 0x7FFFFFFFu / d;        /* 除法 */
+然后一个最多 32 轮的循环逐步提升精度
+算一个魔数内部要做三次除法，外加三十多轮循环。所以"用魔数避开除法"这句话只对使用阶段成立，初始化阶段不但没避开，还做了三次。
+周期对比（粗略量级）：
+                      无硬件除法器    有硬件除法器
+软件/硬件除法 C_div    约 150 周期     26 周期
+魔数乘法 C_mul         约 5 周期       约 5 周期
+魔数初始化 C_init      约 500 周期     约 175 周期
+单次使用时，直接除法 150 周期，算魔数再乘法 505 周期，亏三倍以上。
+回本点由下式给出：
+C_init + N * C_mul < N * C_div
+N > C_init / (C_div - C_mul)
+无硬件除法器时约 4 次回本，有硬件除法器时约 9 次回本。libdivide 文档给出的 10 到 20 次是保守估计，计入了分支预测失败和结构体访存的开销。
+结论：N 小于 10 不要碰，大于 100 收益显著，大于 1000 基本等于把除法开销清零。
+2.5 编译期常数为什么是免费的
+n / 13
+这里的魔数是 gcc 在开发机上用 x86 的 DIV 算出来的，算完写成立即数嵌进指令流。目标机一个周期都没花。所以编译期常数除法的成本只有 C_mul，没有 C_init。这和运行时魔数是两回事，不要混为一谈。
+也正因为魔数是立即数，它不占数据内存，不需要查表。程序里出现过几个常数除数，就有几个魔数，各自待在自己那条指令里。
+有人会问是否需要预先存一张所有除数的魔数表。答案是存不下也不必存：32 位除数全集需要 2^32 乘以 8 字节等于 32 GB，而且其中 99.99% 的条目永远用不到。
+2.6 除数编译期未知时的完整决策
+除数编译期已知？
+├─ 是 → 编译器出魔数，无需任何额外工作
+└─ 否 → 同一个 d 会被复用很多次吗？
+         ├─ 是 → 运行时算一次魔数后复用（libdivide）
+         └─ 否 → d 有界吗？
+                  ├─ 是 → 预建魔数表，查表
+                  └─ 否 → 老实做除法，没有更好的办法
+关于运行时复用：除数虽然编译期未知，但运行时某个时刻它就确定了。典型场景是循环外取到 d，循环内用上百万次。这时值得在循环外算一次魔数，循环内全用乘法。识别出"d 在某个作用域内不变"这件事编译器做不到，但人知道。
+关于有界除数：前面说全表存不下，但只要能约束范围，表立刻变得可行。
+d < 256    表大小 256 x 8 字节 = 2 KB
+d < 1024   8 KB
+d < 65536  512 KB
+很多场景的除数天然有界：采样率分频比、通道数、像素格式字节数、协议字段长度。只要能说清 d 不会超过 N，这条路最省事。
+补充手段还有三个。常量特化：把最常见的几个值单独用 switch 拎出来，编译器对每一支按常数处理。缓存上次结果：d 变化很慢时（比如每帧改一次），用一次比较换掉一次除法。限定为 2 的幂：如果能控制接口，让调用方只传 2 的幂，取模退化成一次按位与——哈希表容量和环形缓冲深度基本都是这么设计的，不是巧合。
+2.7 没有乘法器时的长除法
+当除数是运行时变量且没有硬件除法器时，编译器只能调用 __udivsi3，其典型实现就是手工长除法：
+uint32_t udiv32(uint32_t n, uint32_t d)
+{
+    uint32_t q = 0;
+    uint32_t r = 0;
+    int i;
+
+    for (i = 31; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1u);
+        if (r >= d) {
+            r -= d;
+            q |= 1u << i;
+        }
+    }
+    return q;        /* 余数留在 r 中 */
+}
+与小学竖式除法完全一样，只是基数从 10 变成 2——所以每轮的商只能是 0 或 1，"试商"退化成一次比较。固定 32 轮。
+还有一个经典技巧，无乘法除以 10：
+uint32_t q = (n >> 1) + (n >> 2);
+q += q >> 4;  q += q >> 8;  q += q >> 16;
+q >>= 3;
+if (n - q * 10 >= 10) q++;      /* 其中 *10 可写成 (q<<3)+(q<<1) */
+思路是用 1/2 + 1/4 + 1/64 + ... 这串 2 的幂逼近 1/10，最后补一次修正。纯移位加法，连乘法器都不需要。
+2.8 本题为什么连魔数都不需要
+sim_print_dec32 要把一个 32 位数按十进制打出来。除数是 10 的幂，而且被除数每轮都在变小，所以最简单的办法是减法表：
+static const uint32_t pow10[10] = {
+    1000000000u, 100000000u, 10000000u, 1000000u, 100000u,
+    10000u, 1000u, 100u, 10u, 1u
+};
+
+for (i = 0; i < 10; i++) {
+    char d = '0';
+    while (v >= pow10[i]) { v -= pow10[i]; d++; }
+    ...
+}
+每位最多减 9 次，10 位总共最多 90 次减法。对比走 __udivsi3 的方案：10 次调用乘以 32 轮循环等于 320 轮，还要链接 libgcc。减法表又短又快，而且连数组缓存和反序输出都不需要——可以直接从高位往低位打。
+这正是题目把"十进制打印"单独列为一项的用意。用了 / 和 % 等于把题目的核心跳过去了。
+2.9 对验证工作的意义
+如果你验证的核带除法器，它通常是高风险点，原因正是"非流水 + 长延迟 + 多个特殊边界"的组合：
+除零行为。x86 触发 #DE 异常；RISC-V 规定不产生异常，DIVU 返回全 1、REMU 返回被除数。两套语义完全不同，同一段 C 代码在两个平台上行为不一样。这意味着除零必须进测试点清单，它的语义是架构规定的，不能靠直觉。
+有符号溢出。INT_MIN / -1 的数学结果是 2^31，放不进 32 位。x86 触发异常，RISC-V 规定回绕成 INT_MIN。
+长延迟被中断打断。除法执行到第 20 周期时来了中断，是丢弃重做还是不可中断？这里很容易出 bug。
+背靠背除法的 stall 逻辑。非流水单元的占用标志写错时，第二条除法可能读到第一条的中间结果。
+提前退出优化。很多实现会在被除数较小时提前结束，这条快速路径常常是缺陷集中区。
+这几条放进测试点清单基本都能抓到东西，尤其是"中断打断除法"和"背靠背"两项。
+从架构角度，是否为除法付面积是个 profile 驱动的决策，而 profile 数据往往来自验证环境跑的真实 workload。除法用得多的场景（图像归一化、定点滤波、取模哈希），常见做法是加一个 radix-4/radix-16 协处理器，或者用倒数查表加牛顿迭代——后者只需要乘加器，用 x(n+1) = x(n) * (2 - d * x(n)) 迭代求 1/d，每轮精度翻倍，三到四轮达到 32 位。它本质上是把魔数法硬件化，GPU 和 DSP 大量采用。
+第三部分 SoC 验证的基础操作
+3.1 必备操作清单
+一个 SoC 级验证环境里反复出现的基础动作，大致可归为九类：
+寄存器读写。整字读写、位域读写，这是一切操作的基础。
+轮询等待。等某个状态位变成期望值，必须带超时，超时后要能报告而不是挂死。
+延时。等待固定周期数，用于满足时序规格（如复位释放后的稳定时间）。
+时钟与复位控制。使能外设时钟、释放软复位，顺序不能错。
+中断处理。使能、触发、响应、清除。
+DMA 搬运与数据比对。
+日志与结果上报。让仿真结果能被回归脚本自动判定。
+错误注入与异常路径。
+低功耗与多核场景的进入退出。
+3.2 练习路线
+按依赖关系排成七题，每题的产物是下一题的基础设施：
+第一题，寄存器访问原语与冒烟用例（即本文的 EX01）。
+第二题，时钟使能、软复位、寄存器默认值全表检查。
+第三题，外设 loopback 收发一帧。
+第四题，中断（收发完成中断）。
+第五题，DMA 搬运与数据比对。
+第六题，两外设并发与中断嵌套。
+第七题，低功耗唤醒与多核启动。
+3.3 寄存器属性
+验证中必须分清的几种属性，它们决定了访问方式和检查方法：
+RO（只读）。写入被忽略，读回恒为固定值。检查方法是写一个与期望值不同的图案（如全 1），再读回确认未变。
+RW（读写）。写什么读什么。检查方法是写入若干图案逐个读回，图案要覆盖相邻位翻转的情况，典型是 0xA5A55A5A、0x5A5AA5A5、全 1、全 0 这四个。
+W1C（写 1 清零）。写 1 清除该位，写 0 无效果。中断状态寄存器普遍是这个属性。检查方法分三步：先让它置位，读回确认为 1；写 0，读回确认仍为 1；写 1，读回确认变为 0。中间那一步最容易被漏掉，而它恰恰是区分 W1C 和普通 RW 的唯一检查。
+保留位。写入后读回恒为 0。检查方法是写全 1 读回看是否仍为 0，同时确认相邻位段未被影响。
+WO（只写）。只能写，读行为未定义或恒为 0。SIM_CTRL 的几个寄存器属于此类。
+3.4 读-改-写与 W1C 的冲突
+这是寄存器访问中最经典的陷阱。write_field 的实现必然是：
+读出整字 -> 清掉目标位段 -> 填入新值 -> 整字写回
+这个序列作用在含 W1C 位的寄存器上会出事：读的时候那些 W1C 位可能是 1（表示有待处理的中断），写回时这些 1 被原样写了回去，于是无意中清除了这些中断状态。
+现象是中断莫名丢失，而且与时序相关——只有在"修改配置的同时恰好来了中断"时才发生，复现概率低，日志上看不出任何异常。这类 bug 极难定位。
+对于同时含 RW 位和 W1C 位的混合寄存器，正确的访问方式是：构造一个完整的写值，其中 RW 位段填入目标值，W1C 位段全部填 0（写 0 对 W1C 无效果），然后整字写入，不做读-改-写。
+这就是为什么 hal.h 里要求写明 write_field 对 W1C 的使用约束——约定不写在接口上，调用者就会按直觉使用它。
+3.5 外设上电顺序
+规格给出的行为：
+时钟未使能时访问外设，无总线响应，处理器永久停顿。注意这不是返回错误，是彻底挂死——仿真日志停在那里不再前进。
+时钟已使能但复位未释放时，访问能够完成，但读回恒为 0。
+软复位释放后需要等待至少 16 个时钟周期，外设才进入可用状态。
+由此得出正确顺序：先使能时钟，再释放软复位，然后等待稳定时间，最后才能访问外设寄存器。
+如果把"释放软复位"写在"使能时钟"之前，现象取决于复位寄存器所在的位置。本题的 SRST_N 位于 SYSCTRL 中，而 SYSCTRL 时钟常开，所以写操作本身能完成；但复位释放在没有时钟的情况下不会真正生效（复位释放需要时钟边沿同步），随后使能时钟时外设处于不确定状态。定位这类问题时，最先看的波形是外设的时钟信号与复位信号的相对时序——确认复位释放沿之后是否有足够的时钟边沿。
+第四部分 EX01 题目与环境规格
+4.1 虚拟 SoC 地址空间
+0x0000_0000   64 KB   ROM        代码与只读数据
+0x2000_0000   64 KB   SRAM       栈顶 0x2001_0000（向下增长）
+0x4000_0000    4 KB   SYSCTRL    时钟常开，无需使能
+0x4001_0000    4 KB   UART0
+0x4002_0000    4 KB   SPI0
+0xF000_0000    4 KB   SIM_CTRL   测试平台提供，非真实硬件
+关于栈顶值 0x2001_0000：它等于 SRAM 基地址加 64 KB，是末地址加一，本身不可访问。最后一个有效字节是 0x2000_FFFF。栈向下增长，所以初始栈指针指向这个"一过端"的位置，第一次压栈会落到 0x2000_FFFC。
+4.2 SYSCTRL 寄存器
+偏移  名称       属性  复位值        位域
+0x00  ID         RO    0x5350_0100   [31:0]
+0x04  VERSION    RO    0x0001_0000   [31:16] 主版本，[15:0] 次版本
+0x08  CLK_EN     RW    0             [0] UART0，[1] SPI0
+0x0C  SRST_N     RW    0             [0] UART0，[1] SPI0，低有效
+0x10  STATUS     RO    0             [0] pll_lock
+0x14  SCRATCH    RW    0             [31:0] 无语义
+0x18  IRQ_STAT   W1C   0             [0] 测试中断
+0x1C  CFG        RW    0             [3:0] 分频，[7:4] 模式，[15:8] 保留，[31:16] 用户标记
+UART0 与 SPI0 布局相同：0x00 是 ID（RO，UART0 为 0x0A17_0100，SPI0 为 0x5B17_0100），0x04 是 CTRL（RW，[0] 为使能位）。
+SIM_CTRL：0x00 CONSOLE（WO，写一个字符即输出），0x04 FINISH（WO，PASS 写 0x5A5A_5A5A，FAIL 写 0xDEAD_DEAD），0x08 CYCLE（RO，当前周期计数），0x0C IRQ_FORCE（WO，写 0x1 使 IRQ_STAT[0] 置位）。
+4.3 关键时序规格
+pll_lock 在上电后约 500 个时钟周期拉高。这个数字直接决定超时常量的取值——如果超时设成 100 或 200，轮询必然超时，测试必然 FAIL，而 RTL 其实完全正常。这类"测试本身的 bug"比设计 bug 更浪费时间，因为所有人会先去查设计。超时值应当取规格值的数倍留足余量，本文取 5000。
+软复位释放后需等待至少 16 个时钟周期。注意不要把等待值取成 16 这个下限临界值：delay_cycles 通过轮询 CYCLE 寄存器实现，存在粒度误差，取 32 更稳妥。
+CFG[15:8] 为保留位，写入后读回恒为 0。
+4.4 单 bit 用掩码，多位位段用位号
+这是命名上最容易混淆的一点。
+单 bit 定义为掩码：
+#define SYSCTRL_CLK_EN_UART0    BIT(0)
+理由是单 bit 的典型用法是用 | 组合、用 & 判断，或者作为 poll_until 的 mask 参数传入，这些场合要的都是掩码形式。
+多位位段定义为 MSB 和 LSB 两个位号：
+#define SYSCTRL_CFG_MODE_MSB    7
+#define SYSCTRL_CFG_MODE_LSB    4
+理由是 FIELD_GET、FIELD_SET、read_field、write_field 的签名吃的都是位号，不是掩码。如果把多位位段定义成掩码，调用 FIELD_GET 时连参数个数都对不上，这是硬错误。
+命名层级统一为 模块_寄存器_位名，例如 SYSCTRL_CLK_EN_UART0。注意不要写成 UART0_CLK_EN——那个位物理上属于 SYSCTRL 的 CLK_EN 寄存器，不属于 UART0。宏是全局名字空间，命名方向反了会在模块增多时造成混乱。
+同理，偏移宏必须带模块前缀。ID_OFS、STATUS_OFS 这种裸名字在加入第二个模块时必然冲突。
+4.5 全局编码规范要点
+宏与常量全大写加下划线，函数与变量全小写，类型以 _t 结尾。
+include guard 格式为 __文件名大写_H__。
+禁止使用 / 和 %（编译期常量折叠除外）。
+硬件地址的指针构造与解引用只允许出现在 hal.c 中，其他文件一律不得出现 (volatile uint32_t *) 这样的写法。这条是分层纪律：换一颗芯片时只有 soc_regs.h 需要改，换一个仿真平台时只有 hal.c 需要改。
+hal.h 不得 include soc_regs.h。HAL 的接口语义是"对任意地址做访问"，它不需要知道有哪些地址。一旦 hal.h 引入 soc_regs.h，HAL 就和这颗芯片绑死，换个项目没法复用。
+用例中禁止出现数值字面量（数组下标与循环计数除外），全部使用 soc_regs.h 中的宏。
+第五部分 完整标准答案
+5.1 bits.h
+#define BIT(n)                      ((uint32_t)1 << (n))
+
+#define FIELD_WIDTH(msb, lsb)       ((msb) - (lsb) + 1)
+
+#define MASK(msb, lsb)              ((uint32_t)(((1ULL << FIELD_WIDTH((msb), (lsb))) - 1ULL) << (lsb)))
+
+#define FIELD_GET(val, msb, lsb)    (((uint32_t)(val) & MASK((msb), (lsb))) >> (lsb))
+
+#define FIELD_SET(val, msb, lsb, fv) \
+    (((uint32_t)(val) & ~MASK((msb), (lsb))) | (((uint32_t)(fv) << (lsb)) & MASK((msb), (lsb))))
+
+#define IS_ALIGNED_4(x)             (((uint32_t)(x) & 0x3u) == 0u)
+
+#define ARRAY_SIZE(a)               (sizeof(a) / sizeof((a)[0]))
+
+#define UNUSED(x)                   ((void)(x))
+
+#define STATIC_ASSERT(cond, tag)    typedef char __static_assert_##tag[(cond) ? 1 : -1]
+
+#define COMPILER_BARRIER()          do { __asm__ __volatile__ ("" : : : "memory"); } while (0)
+逐条说明：
+BIT 的 cast 必须作用在 1 上，不能放在整个表达式外面，理由见 1.3 和 1.5。
+MASK 用 1ULL 提到 64 位，是为了让 MASK(31,0) 这个边界情形合法。FIELD_WIDTH(31,0) 等于 32，1ULL<<32 在 64 位域内完全合法，而 1u<<32 是 UB。最外层的 cast 回 uint32_t 是必需的，不是装饰——没有它，MASK 的类型是 unsigned long long，参与后续运算时会把整个表达式提升到 64 位。
+MASK 中 lsb 被求值两次（一次在 FIELD_WIDTH 内，一次在末尾的移位），FIELD_GET 中 lsb 被求值三次。这类宏必须在注释中标注"参数不得带副作用"（验收项第 12 条）。传入 i++ 这样的表达式会得到完全不可预期的结果。
+FIELD_SET 有三个要点。val 要加括号和 cast；fv 必须用 & MASK(...) 截断到位宽，否则传入超宽的值会污染相邻位段（验收项第 9 条）；fv 要 cast 到 uint32_t 再移位，否则 FIELD_SET(v, 31, 16, 0xBEEF) 这种调用会触发有符号溢出。另外参数名不要用 new，它是 C++ 的保留字，将来头文件被 C++ 代码包含时会直接编译失败。
+IS_ALIGNED_4 判断的是 bit[1:0]，不是 bit[3:0]。4 字节对齐意味着地址能被 4 整除，即最低两位为 0。用 [3:0] 判断会把 0x1004 这个合法的 4 字节对齐地址误判为未对齐。末尾不要写 ? 1 : 0，比较运算符本身就产出 0 或 1。
+ARRAY_SIZE 中的除法是编译期常量折叠，不违反禁除法规范，见 1.13。
+STATIC_ASSERT 的实现靠负数组维度，tag 参数用于避免多次使用时的名字冲突，见 1.8。
+COMPILER_BARRIER 必须用 do-while(0) 包裹，见 1.9 和 1.11。
+5.2 soc_regs.h
+/* 第一层：基地址 */
+#define ROM_BASE                0x00000000u
+#define SRAM_BASE               0x20000000u
+#define SYSCTRL_BASE            0x40000000u
+#define UART0_BASE              0x40010000u
+#define SPI0_BASE               0x40020000u
+#define SIM_CTRL_BASE           0xF0000000u
+
+/* SRAM 末地址加一，栈顶初值，本身不可访问 */
+#define SRAM_STACK_TOP          0x20010000u
+
+/* 地址合成 */
+#define REG_ADDR(base, ofs)     ((uint32_t)(base) + (uint32_t)(ofs))
+
+/* 第二层：偏移 */
+#define SYSCTRL_ID_OFS          0x00u
+#define SYSCTRL_VERSION_OFS     0x04u
+#define SYSCTRL_CLK_EN_OFS      0x08u
+#define SYSCTRL_SRST_N_OFS      0x0Cu
+#define SYSCTRL_STATUS_OFS      0x10u
+#define SYSCTRL_SCRATCH_OFS     0x14u
+#define SYSCTRL_IRQ_STAT_OFS    0x18u
+#define SYSCTRL_CFG_OFS         0x1Cu
+
+/* 第三层：完整地址 */
+#define SYSCTRL_ID              REG_ADDR(SYSCTRL_BASE, SYSCTRL_ID_OFS)
+#define SYSCTRL_VERSION         REG_ADDR(SYSCTRL_BASE, SYSCTRL_VERSION_OFS)
+#define SYSCTRL_CLK_EN          REG_ADDR(SYSCTRL_BASE, SYSCTRL_CLK_EN_OFS)
+#define SYSCTRL_SRST_N          REG_ADDR(SYSCTRL_BASE, SYSCTRL_SRST_N_OFS)
+#define SYSCTRL_STATUS          REG_ADDR(SYSCTRL_BASE, SYSCTRL_STATUS_OFS)
+#define SYSCTRL_SCRATCH         REG_ADDR(SYSCTRL_BASE, SYSCTRL_SCRATCH_OFS)
+#define SYSCTRL_IRQ_STAT        REG_ADDR(SYSCTRL_BASE, SYSCTRL_IRQ_STAT_OFS)
+#define SYSCTRL_CFG             REG_ADDR(SYSCTRL_BASE, SYSCTRL_CFG_OFS)
+
+/* 单 bit 位掩码 */
+#define SYSCTRL_CLK_EN_UART0    BIT(0)
+#define SYSCTRL_CLK_EN_SPI0     BIT(1)
+#define SYSCTRL_SRST_N_UART0    BIT(0)
+#define SYSCTRL_SRST_N_SPI0     BIT(1)
+#define SYSCTRL_STATUS_PLL_LOCK BIT(0)
+#define SYSCTRL_IRQ_STAT_TEST   BIT(0)
+
+/* 多位位段位号 */
+#define SYSCTRL_VERSION_MAJOR_MSB   31
+#define SYSCTRL_VERSION_MAJOR_LSB   16
+#define SYSCTRL_VERSION_MINOR_MSB   15
+#define SYSCTRL_VERSION_MINOR_LSB    0
+#define SYSCTRL_CFG_DIV_MSB          3
+#define SYSCTRL_CFG_DIV_LSB          0
+#define SYSCTRL_CFG_MODE_MSB         7
+#define SYSCTRL_CFG_MODE_LSB         4
+#define SYSCTRL_CFG_RSVD_MSB        15
+#define SYSCTRL_CFG_RSVD_LSB         8
+#define SYSCTRL_CFG_TAG_MSB         31
+#define SYSCTRL_CFG_TAG_LSB         16
+
+/* 期望值与复位值 */
+#define SYSCTRL_ID_EXP              0x53500100u
+#define SYSCTRL_VERSION_EXP         0x00010000u
+#define SYSCTRL_VERSION_MAJOR_EXP   0x0001u
+#define SYSCTRL_VERSION_MINOR_EXP   0x0000u
+#define SYSCTRL_SCRATCH_RST         0x00000000u
+#define SYSCTRL_CFG_RST             0x00000000u
+
+/* UART0 与 SPI0 共用布局 */
+#define PERIPH_ID_OFS           0x00u
+#define PERIPH_CTRL_OFS         0x04u
+#define PERIPH_CTRL_EN          BIT(0)
+
+#define UART0_ID                REG_ADDR(UART0_BASE, PERIPH_ID_OFS)
+#define UART0_CTRL              REG_ADDR(UART0_BASE, PERIPH_CTRL_OFS)
+#define SPI0_ID                 REG_ADDR(SPI0_BASE,  PERIPH_ID_OFS)
+#define SPI0_CTRL               REG_ADDR(SPI0_BASE,  PERIPH_CTRL_OFS)
+
+#define UART0_ID_EXP            0x0A170100u
+#define SPI0_ID_EXP             0x5B170100u
+
+/* SIM_CTRL */
+#define SIM_CTRL_CONSOLE_OFS    0x00u
+#define SIM_CTRL_FINISH_OFS     0x04u
+#define SIM_CTRL_CYCLE_OFS      0x08u
+#define SIM_CTRL_IRQ_FORCE_OFS  0x0Cu
+
+#define SIM_CTRL_CONSOLE        REG_ADDR(SIM_CTRL_BASE, SIM_CTRL_CONSOLE_OFS)
+#define SIM_CTRL_FINISH         REG_ADDR(SIM_CTRL_BASE, SIM_CTRL_FINISH_OFS)
+#define SIM_CTRL_CYCLE          REG_ADDR(SIM_CTRL_BASE, SIM_CTRL_CYCLE_OFS)
+#define SIM_CTRL_IRQ_FORCE      REG_ADDR(SIM_CTRL_BASE, SIM_CTRL_IRQ_FORCE_OFS)
+
+#define SIM_FINISH_PASS         0x5A5A5A5Au
+#define SIM_FINISH_FAIL         0xDEADDEADu
+#define SIM_IRQ_FORCE_TRIG      0x00000001u
+
+/* 时序常量，取值高于规格要求留足余量 */
+#define TIMEOUT_SHORT_CYC       1000u
+#define TIMEOUT_LONG_CYC        5000u
+#define SRST_RELEASE_WAIT_CYC   32u
+
+/* 用例使用的测试图案与写入值 */
+#define SCRATCH_PAT_0           0xA5A55A5Au
+#define SCRATCH_PAT_1           0x5A5AA5A5u
+#define SCRATCH_PAT_2           0xFFFFFFFFu
+#define SCRATCH_PAT_3           0x00000000u
+#define PATTERN_ALL_ONES        0xFFFFFFFFu
+
+#define CFG_DIV_TEST_VAL        0x5u
+#define CFG_MODE_TEST_VAL       0xAu
+#define CFG_TAG_TEST_VAL        0xBEEFu
+#define CFG_RSVD_TEST_VAL       0xFFu
+#define CFG_RSVD_EXP            0x00u
+
+/* 步骤 7 结束后 CFG 的完整期望值：
+ * [31:16]=0xBEEF，[15:8]=0（保留位恒 0），[7:4]=0xA，[3:0]=0x5 */
+#define CFG_EXP_AFTER_FIELD_WR  0xBEEF00A5u
+
+/* 位域期望值 0 与 1 */
+#define FIELD_VAL_0             0x0u
+#define FIELD_VAL_1             0x1u
+关于最后两个宏：用例规范禁止数值字面量，但位域检查的期望值 0 和 1 用宏表达确实有些刻意。这条规范真正针对的是地址、偏移和魔数——它们一旦硬编码在用例里，改规格时就要全文搜索。位域的 0 和 1 属于规则的边缘地带，定义成宏是为了严格符合验收项第 36 条，实际工程中直接写 0u 和 1u 也可接受。
+三层结构的意义在于：基地址变了只改第一层，寄存器挪位置了只改第二层，第三层永远不用动。如果直接写 #define SYSCTRL_CFG 0x4000001C，那么芯片改版时每一行都要重算。
+5.3 hal.h 的三条接口约定
+这三条是前面跳过的部分，但它们的缺失在后续实现中造成了实际损失，所以补全并说明。
+第一条，write_field 对 W1C 寄存器的使用约束：
+/* 约束：禁止用于含 W1C 位的寄存器（本 SoC 中为 SYSCTRL.IRQ_STAT）。
+ *
+ * 本函数内部为读-改-写序列：读出整字，清除目标位段，填入新值，整字写回。
+ * 作用在含 W1C 位的寄存器上时，读阶段取到的 W1C 位若为 1（表示存在
+ * 待处理的中断），写回阶段会把这个 1 原样写回，从而无意中清除该中断状态。
+ *
+ * 后果：中断丢失，且只在"修改配置的同时恰好有中断到来"时发生，
+ * 复现概率低，日志无任何异常，极难定位。
+ *
+ * 混合寄存器（同时含 RW 位与 W1C 位）的正确访问方式：
+ * 构造完整写值，RW 位段填目标值，W1C 位段全部填 0，整字写入，不做读-改-写。
+ */
+void write_field(uint32_t addr, int msb, int lsb, uint32_t val);
+第二条，poll_until 的对齐约定与返回值：
+/* 对齐约定：mask 与 expect 均为"原位"形式，不右对齐。
+ *   判定条件为 (read32(addr) & mask) == expect。
+ *   等待 STATUS[0] 变 1 的调用形式为：
+ *     poll_until(SYSCTRL_STATUS, SYSCTRL_STATUS_PLL_LOCK,
+ *                SYSCTRL_STATUS_PLL_LOCK, TIMEOUT_LONG_CYC)
+ *   注意与 read_field / _check_field 的约定不同，后者返回和接收的是
+ *   右对齐值。两套约定并存是有意的：poll_until 面向位掩码，
+ *   read_field 面向位号。调用时不要混用。
+ *
+ * 返回值：0 表示条件在超时前满足；非 0 表示超时。
+ *   非 0 值当前固定为 1，不携带额外信息。
+ *
+ * timeout_cyc：总时长上限，单位为 SIM_CTRL.CYCLE 的周期数，
+ *   计量起点为函数入口处读到的 CYCLE 值。
+ */
+int poll_until(uint32_t addr, uint32_t mask, uint32_t expect, uint32_t timeout_cyc);
+这条约定缺失的实际代价：实现 poll_until 时写了一半"把 expect 右对齐"的移位代码，又放弃了，留下未初始化的变量和未使用的局部变量。约定没定下来，实现时自己也不知道该按哪种写。
+第三条，sim_puts 是否追加换行：
+/* 不追加换行。需要换行时由调用者显式输出 '\n'。
+ * 理由：本函数需要用于拼装一行多字段的日志，自动换行会使这种用法不可行。
+ * 对照 sim_print_hex32 / sim_print_dec32，那两个函数自带换行，
+ * 用于单独输出一个带标签的值。
+ */
+void sim_puts(const char *s);
+5.4 test_check.h
+extern volatile uint32_t g_err_cnt;   /* 累计失败的检查次数 */
+extern volatile uint32_t g_chk_cnt;   /* 累计执行的检查次数 */
+
+#define CHECK32(addr, expect) \
+    _check32(#addr, __FILE__, __LINE__, (addr), (expect))
+
+#define CHECK_FIELD(addr, msb, lsb, expect) \
+    _check_field(#addr, __FILE__, __LINE__, (addr), (msb), (lsb), (expect))
+
+#define CHECK_EQ(actual, expect, name) \
+    _check_eq((name), __FILE__, __LINE__, (actual), (expect))
+
+#define CHECK_POLL(addr, mask, expect, timeout) \
+    _check_poll(#addr, __FILE__, __LINE__, (addr), (mask), (expect), (timeout))
+
+#define TEST_PASS_TAG   "TEST PASSED"
+#define TEST_FAIL_TAG   "TEST FAILED"
+四个宏结构一致：#addr 取表达式原文，__FILE__ 与 __LINE__ 取调用现场，原参数加括号后转交底层函数。只有 CHECK_EQ 不用 #，因为它比较的是两个数值，表达式原文可能是 cnt_end - cnt_start 这种又长又不说明意图的东西，所以由调用者传一个简短的 name。
+关于结果标识的四条约定：
+标识行必须是固定字符串，不含变量部分，便于回归脚本做精确匹配。
+PASS 与 FAIL 两个标识不能互为子串，否则 grep 会同时命中。
+标识行独占一行。
+判定通过必须依据"出现了 PASSED"，不能依据"没有出现 FAILED"。这一条最关键：仿真挂死、镜像没加载、总线停顿等情况下，日志里一行标识都不会出现，反向判据会把这些全部判成通过。实际项目中这种误判导致的后果很严重——回归一片绿，而实际上一半的用例根本没跑起来。
+5.5 四个检查宏的分工
+CHECK32       检查一个寄存器的全部 32 位
+CHECK_FIELD   检查寄存器的某个位段（其余位是别的含义或不确定值时用）
+CHECK_EQ      检查两个数值变量（没有地址可读的场合）
+CHECK_POLL    检查一个等待过程（等待本身可能超时）
+CHECK_EQ 的典型用途是检查函数返回值、计算结果、软件维护的计数器、两次读之间算出的差值——这些没有地址，CHECK32 用不上。
+CHECK_POLL 是"调用 poll_until 加检查返回值"的二合一封装。它存在的两个理由：
+一是日志信息量。用 CHECK_EQ(poll_until(...), 0, "wait_pll") 也能实现同样的功能，但失败时只能打出"wait_pll 期望 0 实际 1"，看不出在等哪个地址、哪一位、等了多久。CHECK_POLL 拿得到 addr、mask、expect、timeout 四项，能打出完整上下文。对照底层函数签名就能看出这个设计意图——_check_poll 多收的那四个参数全部只用于日志。
+二是消灭"忘记检查返回值"这种失误。只要 poll_until 是裸调用的，就永远存在漏掉返回值的可能，而漏掉之后超时机制等于白写（验收项第 18 条）。封装之后调用即检查，不存在只调用不检查的写法。
+一个重要区分：这四个检查失败时都不终止测试，记录错误后调用方继续往下跑。只有 test_fail 才终止。所以当某个等待的超时属于致命错误（后续步骤完全没有意义）时，不能用 CHECK_POLL，要用 poll_until 加显式的 test_fail。本题第 2 步等待 pll_lock 就是这种情况。
+5.6 hal.c
+void write32(uint32_t addr, uint32_t val)
+{
+    *(volatile uint32_t *)addr = val;
+}
+
+uint32_t read32(uint32_t addr)
+{
+    return *(volatile uint32_t *)addr;
+}
+
+void write_field(uint32_t addr, int msb, int lsb, uint32_t val)
+{
+    uint32_t old = read32(addr);
+
+    write32(addr, FIELD_SET(old, msb, lsb, val));
+}
+
+uint32_t read_field(uint32_t addr, int msb, int lsb)
+{
+    return FIELD_GET(read32(addr), msb, lsb);
+}
+
+int poll_until(uint32_t addr, uint32_t mask, uint32_t expect, uint32_t timeout_cyc)
+{
+    uint32_t start = read32(SIM_CTRL_CYCLE);
+
+    for (;;) {
+        if ((read32(addr) & mask) == expect) {
+            return 0;
+        }
+        if (read32(SIM_CTRL_CYCLE) - start >= timeout_cyc) {
+            return 1;
+        }
+    }
+}
+
+void delay_cycles(uint32_t n)
+{
+    uint32_t start = read32(SIM_CTRL_CYCLE);
+
+    while (read32(SIM_CTRL_CYCLE) - start < n) {
+        /* 空循环体。read32 是 volatile 访问，不会被优化掉，
+         * 因此不需要 COMPILER_BARRIER。 */
+    }
+}
+
+void sim_putchar(char c)
+{
+    write32(SIM_CTRL_CONSOLE, (uint32_t)(unsigned char)c);
+}
+
+void sim_puts(const char *s)
+{
+    while (*s != '\0') {
+        sim_putchar(*s);
+        s++;
+    }
+}
+
+void sim_print_hex32(const char *tag, uint32_t val)
+{
+    static const char digits[] = "0123456789abcdef";
+    int i;
+
+    sim_puts(tag);
+    sim_puts("=0x");
+    for (i = 28; i >= 0; i -= 4) {
+        sim_putchar(digits[(val >> i) & 0xFu]);
+    }
+    sim_putchar('\n');
+}
+
+void sim_print_dec32(const char *tag, uint32_t val)
+{
+    static const uint32_t pow10[10] = {
+        1000000000u, 100000000u, 10000000u, 1000000u, 100000u,
+        10000u,      1000u,      100u,      10u,      1u
+    };
+    int i;
+    int started = 0;
+
+    sim_puts(tag);
+    sim_putchar('=');
+
+    for (i = 0; i < 10; i++) {
+        char d = '0';
+
+        while (val >= pow10[i]) {
+            val -= pow10[i];
+            d++;
+        }
+        if (d != '0' || started || i == 9) {
+            sim_putchar(d);
+            started = 1;
+        }
+    }
+    sim_putchar('\n');
+}
+逐个说明：
+write32 和 read32 的 volatile 不可省，理由见 1.11。这两个函数是全文件唯一允许出现指针构造与解引用的地方。
+poll_until 的三个要点。一是先判断条件再判断超时，这样 timeout_cyc 为 0 时仍会检查一次，符合"至少尝试一次"的直觉。二是两个出口各自 return，不要用 break 汇到一处——条件满足和超时两种情况跳出循环后无法区分，这是实际写错的地方。三是超时判定用无符号减法，见 1.6。
+delay_cycles 的空循环体之所以不需要屏障，是因为 read32 内部的 volatile 已经保证每次循环都产生真实的总线访问，编译器不能把循环优化掉。如果改用"空转计数"的写法（for (i=0;i<n;i++);），编译器会直接删掉整个循环，而且即便不删，循环次数与时钟周期数也不是同一个量——这就是验收项第 19 条要求"延时长度不受优化等级影响"的含义。
+sim_putchar 里的双重 cast 是必需的。char 的符号性由实现定义，在 char 为 signed 的平台上，值大于等于 0x80 的字符（例如 UTF-8 中文的任何一个字节）直接 cast 到 uint32_t 会发生符号扩展，0x80 变成 0xFFFFFF80。先转 unsigned char 再转 uint32_t 可以避免这一点。
+sim_print_hex32 必须固定 8 位宽并补零（验收项第 22 条）。从高位 i=28 开始每次右移 4 位，天然保证固定宽度，不需要额外处理。固定宽度不是美观问题——日志按列对齐之后，才能一眼扫出两个值在哪一位上不同。
+sim_print_dec32 中的 i == 9 这个条件专门处理 val 为 0 的情形：前九轮因为 d 为 '0' 且 started 为假而不输出，到最后一轮强制输出一个 '0'。缺了它，打印 0 会得到空字符串，而 0 恰恰是寄存器最常见的值——复位值、清零后、读不回来时都是 0（验收项第 23 条）。
+5.7 test_check.c
+volatile uint32_t g_err_cnt = 0;
+volatile uint32_t g_chk_cnt = 0;
+
+/* 本文件自备的不换行输出辅助。
+ * hal.c 的 sim_print_hex32 自带换行，用于单独打印一个值，
+ * 拼装一行多字段日志时用不了。 */
+static void put_hex32(const char *tag, uint32_t v)
+{
+    static const char digits[] = "0123456789abcdef";
+    int i;
+
+    sim_puts(tag);
+    sim_puts("0x");
+    for (i = 28; i >= 0; i -= 4) {
+        sim_putchar(digits[(v >> i) & 0xFu]);
+    }
+}
+
+static void put_dec(uint32_t v)
+{
+    static const uint32_t pow10[10] = {
+        1000000000u, 100000000u, 10000000u, 1000000u, 100000u,
+        10000u,      1000u,      100u,      10u,      1u
+    };
+    int i;
+    int started = 0;
+
+    for (i = 0; i < 10; i++) {
+        char d = '0';
+
+        while (v >= pow10[i]) {
+            v -= pow10[i];
+            d++;
+        }
+        if (d != '0' || started || i == 9) {
+            sim_putchar(d);
+            started = 1;
+        }
+    }
+}
+
+static void put_site(const char *file, int line)
+{
+    sim_puts(" @");
+    sim_puts(file);
+    sim_puts(" line=");
+    put_dec((uint32_t)line);
+    sim_putchar('\n');
+}
+
+void _check32(const char *expr, const char *file, int line,
+              uint32_t addr, uint32_t expect)
+{
+    uint32_t actual = read32(addr);
+
+    g_chk_cnt++;
+
+    if (actual == expect) {
+        return;
+    }
+
+    g_err_cnt++;
+
+    sim_puts("[FAIL] ");
+    sim_puts(expr);
+    put_hex32(" addr=", addr);
+    put_hex32(" exp=", expect);
+    put_hex32(" act=", actual);
+    put_site(file, line);
+}
+
+void _check_field(const char *expr, const char *file, int line,
+                  uint32_t addr, int msb, int lsb, uint32_t expect)
+{
+    uint32_t actual = read_field(addr, msb, lsb);
+
+    g_chk_cnt++;
+
+    if (actual == expect) {
+        return;
+    }
+
+    g_err_cnt++;
+
+    sim_puts("[FAIL] ");
+    sim_puts(expr);
+    sim_putchar('[');
+    put_dec((uint32_t)msb);
+    sim_putchar(':');
+    put_dec((uint32_t)lsb);
+    sim_putchar(']');
+    put_hex32(" addr=", addr);
+    put_hex32(" exp=", expect);
+    put_hex32(" act=", actual);
+    put_site(file, line);
+}
+
+void _check_eq(const char *name, const char *file, int line,
+               uint32_t actual, uint32_t expect)
+{
+    g_chk_cnt++;
+
+    if (actual == expect) {
+        return;
+    }
+
+    g_err_cnt++;
+
+    sim_puts("[FAIL] ");
+    sim_puts(name);
+    put_hex32(" exp=", expect);
+    put_hex32(" act=", actual);
+    put_site(file, line);
+}
+
+void _check_poll(const char *expr, const char *file, int line,
+                 uint32_t addr, uint32_t mask, uint32_t expect,
+                 uint32_t timeout_cyc)
+{
+    g_chk_cnt++;
+
+    if (poll_until(addr, mask, expect, timeout_cyc) == 0) {
+        return;
+    }
+
+    g_err_cnt++;
+
+    sim_puts("[TIMEOUT] ");
+    sim_puts(expr);
+    put_hex32(" addr=", addr);
+    put_hex32(" mask=", mask);
+    put_hex32(" exp=", expect);
+    put_hex32(" act=", read32(addr));
+    sim_puts(" after ");
+    put_dec(timeout_cyc);
+    sim_puts(" cyc");
+    put_site(file, line);
+}
+
+void test_begin(const char *tc_name)
+{
+    g_chk_cnt = 0;
+    g_err_cnt = 0;
+
+    sim_puts("[TEST BEGIN] ");
+    sim_puts(tc_name);
+    sim_putchar('\n');
+}
+
+void test_fail(const char *msg)
+{
+    sim_puts("[FATAL] ");
+    sim_puts(msg);
+    sim_putchar('\n');
+    sim_puts(TEST_FAIL_TAG);
+    sim_putchar('\n');
+
+    write32(SIM_CTRL_FINISH, SIM_FINISH_FAIL);
+
+    for (;;) {
+        COMPILER_BARRIER();
+    }
+}
+
+void test_finish(void)
+{
+    sim_puts("[SUMMARY] checks=");
+    put_dec(g_chk_cnt);
+    sim_puts(" errors=");
+    put_dec(g_err_cnt);
+    sim_putchar('\n');
+
+    if (g_err_cnt == 0) {
+        sim_puts(TEST_PASS_TAG);
+        sim_putchar('\n');
+        write32(SIM_CTRL_FINISH, SIM_FINISH_PASS);
+    } else {
+        sim_puts(TEST_FAIL_TAG);
+        sim_putchar('\n');
+        write32(SIM_CTRL_FINISH, SIM_FINISH_FAIL);
+    }
+
+    for (;;) {
+        COMPILER_BARRIER();
+    }
+}
+四个检查函数的骨架完全一致：计数，读一次，相等就早返回，否则记错并打日志。早返回的好处是失败路径不必缩进，同时保证 g_chk_cnt 无论成败都会累加。
+最关键的一行是 g_err_cnt++。缺了它，检查失败了但计数器不动，test_finish 看到 g_err_cnt 为 0 就打 PASSED，于是整套框架的结论恒为通过——寄存器全读错、位域全不对，日志里一行行 FAIL 刷过去，最后一行仍然是 TEST PASSED，回归永远绿灯。
+这个错误比编译错误严重得多：编译错误会被拦住，而它会静默生效，并且让所有人相信设计是好的。题目给出 g_err_cnt 的定义（"累计失败的检查次数"）和它的用途（"test_finish 根据 g_err_cnt 决定结果"），但没有一句话明确写"每次失败时必须自增"。这个动作要从语义推出来：既然它的含义是累计失败数，既然 test_finish 靠它判结果，那么必须有人在失败时加它，而唯一能加的地方就是这四个函数。
+实际项目中的 spec 大量是这种写法——寄存器手册只说某位"表示 FIFO 当前深度"，不会告诉你谁负责更新它。补上这一跳是必须练的能力。
+_check_poll 超时后又读了一次 addr 打进日志，这次读只用于诊断，不参与判定，所以不违反 1.12 的规则。没有它，日志只能告诉你"等不到"；有它才知道卡在什么状态上。
+_check_poll 内部直接调用 poll_until 而不自己写轮询循环，否则超时判定存在两份实现，回绕处理迟早会不一致。
+test_fail 和 test_finish 在写入 FINISH 魔数后进入死循环。循环体放 COMPILER_BARRIER 而不是空语句，是为了防止编译器把空循环删掉；同时它不生成任何指令，因此不产生总线访问，满足"此后不得再产生总线访问"的要求（验收项第 26 条）。
+典型日志输出：
+[TEST BEGIN] TC_SMOKE
+[FAIL] SYSCTRL_CFG[7:4] addr=0x4000001c exp=0x0000000a act=0x00000000 @tc_smoke.c line=62
+[TIMEOUT] SYSCTRL_STATUS addr=0x40000010 mask=0x00000001 exp=0x00000001 act=0x00000000 after 5000 cyc @tc_smoke.c line=31
+[SUMMARY] checks=31 errors=2
+TEST FAILED
+5.8 tc_smoke.c
+本节答案需要在 5.2 的 soc_regs.h 基础上再补两个宏：
+#define PATTERN_ALL_ZEROS       0x00000000u
+#define PERIPH_CTRL_OFF         0x00000000u
+用例主体：
+int main(void)
+{
+    static const uint32_t scratch_pat[] = {
+        SCRATCH_PAT_0, SCRATCH_PAT_1, SCRATCH_PAT_2, SCRATCH_PAT_3
+    };
+    int i;
+
+    /* 步骤 1：测试开始 */
+    test_begin("TC_SMOKE");
+
+    /* 步骤 2：等待 pll_lock。超时为致命错误，不能用 CHECK_POLL，
+     * 因为后者不终止执行；时钟没锁定时后续所有步骤都没有意义。 */
+    sim_puts("[STEP 2] wait pll_lock\n");
+    if (poll_until(SYSCTRL_STATUS, SYSCTRL_STATUS_PLL_LOCK,
+                   SYSCTRL_STATUS_PLL_LOCK, TIMEOUT_LONG_CYC) != 0) {
+        test_fail("pll_lock not asserted");
+    }
+
+    /* 步骤 3：ID 与 VERSION，整字加两个位段 */
+    sim_puts("[STEP 3] sysctrl id and version\n");
+    CHECK32(SYSCTRL_ID,      SYSCTRL_ID_EXP);
+    CHECK32(SYSCTRL_VERSION, SYSCTRL_VERSION_EXP);
+    CHECK_FIELD(SYSCTRL_VERSION, SYSCTRL_VERSION_MAJOR_MSB,
+                SYSCTRL_VERSION_MAJOR_LSB, SYSCTRL_VERSION_MAJOR_EXP);
+    CHECK_FIELD(SYSCTRL_VERSION, SYSCTRL_VERSION_MINOR_MSB,
+                SYSCTRL_VERSION_MINOR_LSB, SYSCTRL_VERSION_MINOR_EXP);
+
+    /* 步骤 4：SCRATCH 复位值 */
+    sim_puts("[STEP 4] scratch reset value\n");
+    CHECK32(SYSCTRL_SCRATCH, SYSCTRL_SCRATCH_RST);
+
+    /* 步骤 5：SCRATCH 的 RW 测试。四个图案覆盖相邻位交替翻转、
+     * 全 1 与全 0 四种情形，能发现位线短路、固定 0、固定 1 三类问题。 */
+    sim_puts("[STEP 5] scratch rw\n");
+    for (i = 0; i < (int)ARRAY_SIZE(scratch_pat); i++) {
+        sim_print_hex32("  pattern", scratch_pat[i]);
+        write32(SYSCTRL_SCRATCH, scratch_pat[i]);
+        CHECK32(SYSCTRL_SCRATCH, scratch_pat[i]);
+    }
+
+    /* 步骤 6：ID 的 RO 测试 */
+    sim_puts("[STEP 6] sysctrl id ro\n");
+    write32(SYSCTRL_ID, PATTERN_ALL_ONES);
+    CHECK32(SYSCTRL_ID, SYSCTRL_ID_EXP);
+
+    /* 步骤 7：CFG 位域写测试。每写一个位段，不仅验证该位段本身，
+     * 还要回头验证之前写过的所有位段仍然完好——这是交叉验证的含义，
+     * 用于发现 write_field 的读-改-写破坏了非目标位段的情形。 */
+    sim_puts("[STEP 7] cfg field write\n");
+
+    write_field(SYSCTRL_CFG, SYSCTRL_CFG_DIV_MSB,
+                SYSCTRL_CFG_DIV_LSB, CFG_DIV_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_DIV_MSB,
+                SYSCTRL_CFG_DIV_LSB, CFG_DIV_TEST_VAL);
+
+    write_field(SYSCTRL_CFG, SYSCTRL_CFG_MODE_MSB,
+                SYSCTRL_CFG_MODE_LSB, CFG_MODE_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_MODE_MSB,
+                SYSCTRL_CFG_MODE_LSB, CFG_MODE_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_DIV_MSB,
+                SYSCTRL_CFG_DIV_LSB, CFG_DIV_TEST_VAL);
+
+    write_field(SYSCTRL_CFG, SYSCTRL_CFG_TAG_MSB,
+                SYSCTRL_CFG_TAG_LSB, CFG_TAG_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_TAG_MSB,
+                SYSCTRL_CFG_TAG_LSB, CFG_TAG_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_MODE_MSB,
+                SYSCTRL_CFG_MODE_LSB, CFG_MODE_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_DIV_MSB,
+                SYSCTRL_CFG_DIV_LSB, CFG_DIV_TEST_VAL);
+
+    /* 整字比对。期望值 0xBEEF00A5 的推算：
+     * [31:16]=0xBEEF，[15:8]=0x00（保留位恒 0），[7:4]=0xA，[3:0]=0x5。
+     * 这个检查能发现位段检查全部通过但仍有其他位被意外置位的情况。 */
+    CHECK32(SYSCTRL_CFG, CFG_EXP_AFTER_FIELD_WR);
+
+    /* 步骤 8：保留位测试。写全 1 后该位段仍读回 0，
+     * 同时整字比对确认其余位段未被影响。 */
+    sim_puts("[STEP 8] cfg reserved field\n");
+    write_field(SYSCTRL_CFG, SYSCTRL_CFG_RSVD_MSB,
+                SYSCTRL_CFG_RSVD_LSB, CFG_RSVD_TEST_VAL);
+    CHECK_FIELD(SYSCTRL_CFG, SYSCTRL_CFG_RSVD_MSB,
+                SYSCTRL_CFG_RSVD_LSB, CFG_RSVD_EXP);
+    CHECK32(SYSCTRL_CFG, CFG_EXP_AFTER_FIELD_WR);
+
+    /* 步骤 9：外设上电。顺序必须是先时钟后复位，
+     * 释放复位之后还要等待规格要求的稳定时间。 */
+    sim_puts("[STEP 9] peripheral power up\n");
+    write32(SYSCTRL_CLK_EN, SYSCTRL_CLK_EN_UART0 | SYSCTRL_CLK_EN_SPI0);
+    write32(SYSCTRL_SRST_N, SYSCTRL_SRST_N_UART0 | SYSCTRL_SRST_N_SPI0);
+    delay_cycles(SRST_RELEASE_WAIT_CYC);
+
+    /* 步骤 10：外设 ID。这同时验证了步骤 9 的上电流程是否成功，
+     * 因为复位未释放时这两个寄存器会读回 0。 */
+    sim_puts("[STEP 10] peripheral id\n");
+    CHECK32(UART0_ID, UART0_ID_EXP);
+    CHECK32(SPI0_ID,  SPI0_ID_EXP);
+
+    /* 步骤 11：外设 CTRL[0] 读写。CTRL 只有 bit0 有定义，
+     * 用整字读写比位域接口更直接。 */
+    sim_puts("[STEP 11] peripheral ctrl rw\n");
+    write32(UART0_CTRL, PERIPH_CTRL_EN);
+    CHECK32(UART0_CTRL, PERIPH_CTRL_EN);
+    write32(UART0_CTRL, PERIPH_CTRL_OFF);
+    CHECK32(UART0_CTRL, PERIPH_CTRL_OFF);
+
+    write32(SPI0_CTRL, PERIPH_CTRL_EN);
+    CHECK32(SPI0_CTRL, PERIPH_CTRL_EN);
+    write32(SPI0_CTRL, PERIPH_CTRL_OFF);
+    CHECK32(SPI0_CTRL, PERIPH_CTRL_OFF);
+
+    /* 步骤 12：IRQ_STAT[0] 的 W1C 测试。
+     * 全程使用 write32 而不是 write_field——后者的读-改-写会在读阶段
+     * 取到置位的 W1C 位，写回时无意清除它。这正是 hal.h 中那条约束。 */
+    sim_puts("[STEP 12] irq_stat w1c\n");
+
+    write32(SIM_CTRL_IRQ_FORCE, SIM_IRQ_FORCE_TRIG);
+    CHECK32(SYSCTRL_IRQ_STAT, SYSCTRL_IRQ_STAT_TEST);   /* 已置位 */
+
+    write32(SYSCTRL_IRQ_STAT, PATTERN_ALL_ZEROS);
+    CHECK32(SYSCTRL_IRQ_STAT, SYSCTRL_IRQ_STAT_TEST);   /* 写 0 无效，仍为 1 */
+
+    write32(SYSCTRL_IRQ_STAT, SYSCTRL_IRQ_STAT_TEST);
+    CHECK32(SYSCTRL_IRQ_STAT, PATTERN_ALL_ZEROS);       /* 写 1 清零 */
+
+    /* 步骤 13：测试结束。test_finish 不返回，
+     * 因此后面的 return 语句不可达，保留它只是为了满足 main 的签名。 */
+    test_finish();
+
+    return 0;
+}
+几个设计决定值得单独强调。
+步骤 2 用 poll_until 加 test_fail，不用 CHECK_POLL。这是四个检查宏"失败不终止"约定的直接后果：pll_lock 没锁定意味着整个芯片的时钟都不可靠，继续执行后面的步骤只会产生一堆无意义的失败日志，淹没真正的信息。验收项第 35 条专门检查"超时后确实没有执行后续任何访问"。
+步骤 5 的四个图案不是随意选的。0xA5A55A5A 和 0x5A5AA5A5 互为反码且相邻位交替，能发现相邻位线短路；全 1 能发现固定 0 故障；全 0 能发现固定 1 故障。这是寄存器 RW 测试的标准图案组合。
+步骤 7 的交叉验证是本步骤的核心。只检查刚写的位段是不够的——write_field 如果实现有误（例如 FIELD_SET 的 fv 没有截断到位宽），破坏的是相邻位段，而相邻位段只有回头去查才会发现。最后的整字比对再补一层：它能发现所有位段检查都通过、但仍有其他位被意外置位的情况。
+步骤 11 和步骤 12 用整字读写而不用位域接口。CTRL 和 IRQ_STAT 都只有 bit0 有定义，整字操作更直接；对 IRQ_STAT 而言更是必须——用 write_field 会触发 W1C 的读-改-写问题。
+每个步骤开头都有一行 [STEP n] 日志（验收项第 30 条）。少了它，日志里出现一个 FAIL 时只能靠文件行号定位，而行号在代码改动后就失效了。步骤标记是稳定的。
+第六部分 思考题解答
+1. read32 为什么必须保证恰好一次访问
+对内存映射寄存器，"读"这个动作本身就可能有副作用，次数变多或变少都会改变硬件状态。
+访问次数变少的后果：以轮询状态寄存器为例，如果编译器把循环内的读提到循环外只读一次，循环条件永远基于那个过期的值判断，程序死循环。这是缺少 volatile 时最典型的现象。
+访问次数变多的后果：以读清（read-to-clear）类型的中断状态寄存器为例，第一次读已经把状态清除了，第二次读得到 0。如果代码里写了两次读（比如一次用于判断、一次用于打日志），判断用的是真实值，日志打的是被清掉之后的 0，出现"判定失败但日志显示一切正常"的矛盾现象。
+FIFO 数据寄存器更直接：每读一次就弹出一个数据。多读一次就丢一个数据，少读一次就卡住。
+所以 hal 层必须做到源码写了几次访问，硬件上就发生几次，一次不多一次不少。实现手段是 volatile；使用层面的纪律是"一次检查只读一次，结果存入局部变量"。
+2. MASK(31, 0) 的直觉写法会触发什么问题
+直觉写法是：
+#define MASK(msb, lsb) (((1u << ((msb)-(lsb)+1)) - 1u) << (lsb))
+MASK(31,0) 展开后需要计算 1u << 32。C 标准规定，当移位量大于或等于被移位对象的位宽时，行为未定义。这与"溢出"是两类不同的 UB，这一类是移位量越界。
+后果的危险之处在于它不是一个确定的错误值。x86 的移位指令会对移位量取模 32，所以 1u<<32 实际执行的是 1u<<0，得到 1，减一得到 0，MASK(31,0) 返回 0x00000000——与期望的 0xFFFFFFFF 恰好相反，而且是最坏的一种相反：掩码为 0 意味着 FIELD_GET 永远返回 0，FIELD_SET 永远不改任何位，所有相关检查都会"通过"或者得到看似合理的错误值。
+ARM 的行为又不同，移位量取模 256，1u<<32 得到 0。
+同一份代码在两个架构上给出不同的错误结果，而且都不报错。解决办法是把中间计算提到 64 位：
+#define MASK(msb, lsb) ((uint32_t)(((1ULL << FIELD_WIDTH((msb),(lsb))) - 1ULL) << (lsb)))
+1ULL << 32 在 64 位类型里完全合法，减一得到 0xFFFFFFFF，再 cast 回 uint32_t。
+3. FIELD_SET 为什么返回新值而非原地修改
+如果设计成原地修改，宏体必须包含赋值语句：
+#define FIELD_SET(var, msb, lsb, fv) \
+    do { (var) = ((var) & ~MASK(...)) | ...; } while (0)
+这带来四个问题。
+第一，无法用于常量表达式和临时值。write32(addr, FIELD_SET(old, 7, 4, 5)) 这种写法变得不可能，必须先声明一个变量、调用宏、再传入，每个调用点都膨胀成三行。
+第二，参数必须是左值，这个约束无法在宏层面检查。传入一个表达式（如 FIELD_SET(a+b, ...)）会产生难以理解的编译错误。
+第三，无法组合。返回值形式可以嵌套：
+FIELD_SET(FIELD_SET(v, 7, 4, mode), 3, 0, div)
+一次构造出两个位段都填好的值，然后一次写入硬件。原地修改形式做不到这一点，只能写两次，而对硬件寄存器来说，写两次就是两次真实的总线事务，中间状态可能被硬件看到——如果这两个位段必须同时生效，这就是一个 bug。
+第四，宏体含赋值语句意味着它有副作用，而参数又会被多次求值，两者叠加会产生极难预料的结果。
+返回新值的形式把"计算"和"写入"分开，计算是纯函数，写入由调用者显式完成，职责清晰。
+4. delay_cycles 用空 for 循环会在哪些情况下失效
+空循环写法：
+for (i = 0; i < n; i++) { }
+失效情形有四种。
+被编译器整体删除。循环没有任何可观察的副作用，i 是局部变量且循环后不再使用，编译器可以证明这个循环对程序状态没有影响，直接删掉。-O0 下保留，-O2 下消失，于是"调试版本正常、发布版本挂掉"。
+循环次数与时钟周期数不对应。一次循环迭代编译成几条指令取决于优化等级、指令调度、是否展开。-O0 可能是 5 条指令，-O2 展开后可能平均不到 1 条。同一个 n 在不同优化等级下的实际延时相差数倍。
+受流水线、缓存、分支预测影响。有缓存的核上，循环体第一次执行要取指，之后命中 I-cache，前后几轮的耗时不同。有分支预测的核上，循环末尾的分支预测成功与失败差别很大。
+受中断影响。循环执行期间若有中断到来，中断处理时间会被计入，实际延时变长。基于周期计数器的实现同样受影响，但它至少保证"不少于 n 个周期"，而循环计数法连这个都保证不了。
+正确做法是读取硬件周期计数器：
+uint32_t start = read32(SIM_CTRL_CYCLE);
+while (read32(SIM_CTRL_CYCLE) - start < n) { }
+read32 的 volatile 保证循环不会被删除，CYCLE 寄存器的值与真实时钟周期直接对应，与优化等级无关。
+5. poll_until 的超时用循环次数计会带来什么问题
+与上题同源，但后果更严重，因为 poll_until 的超时值是跨平台跨配置复用的。
+循环次数与时间的换算关系依赖优化等级、CPU 频率、总线延迟、缓存状态。同一个"超时 1000 次循环"在不同配置下可能对应 1 微秒也可能对应 1 毫秒。
+具体危害有两种方向。
+超时过早：设计其实正常，只是这次仿真跑得慢一些（比如打开了波形转储），轮询在条件满足之前就判定超时，产生一个假失败。调查这种失败极其浪费时间，因为重跑一次可能就过了，看起来像随机失败。
+超时过晚：设计确实挂了，但超时值换算下来相当于几秒的仿真时间，于是用例在那里转很久才报错，或者干脆跑到回归的墙上时间上限被杀掉——那时日志里连超时信息都没有，只有一个被截断的输出。
+用周期数计量则与这些因素全部无关。规格说 pll_lock 在 500 周期内拉高，超时就设 5000 周期，这个数字在任何配置下含义相同，而且可以直接和规格对照。
+6. 周期计数器回绕时超时判定为什么仍然正确
+判定表达式：
+read32(SIM_CTRL_CYCLE) - start >= timeout_cyc
+其中三个量都是 uint32_t。
+论证：C 标准规定无符号整数运算在溢出时按模 2^n 回绕，这是明确定义的行为，不是未定义行为。设当前周期计数的真实值为 T（一个不受 32 位限制的理想值），起始时刻为 T0，则硬件寄存器读出的是 T mod 2^32 和 T0 mod 2^32。
+两者相减再对 2^32 取模：
+(T mod 2^32 - T0 mod 2^32) mod 2^32 = (T - T0) mod 2^32
+只要真实流逝量 T - T0 小于 2^32，上式就等于 T - T0 本身，即真实流逝的周期数。
+数值验证：start = 0xFFFFFFF0，当前读到 0x00000010。按无符号减法，0x00000010 - 0xFFFFFFF0 = 0x00000020 = 32。真实流逝量确实是 32 个周期（从 0xFFFFFFF0 走到 0xFFFFFFFF 是 16 个，再走到 0x00000010 是 16 个）。
+对比错误写法 now > start + timeout：start + timeout 这个加法本身会回绕。当 start = 0xFFFFFFF0、timeout = 5000 时，start + timeout 回绕成一个很小的数 0x00001378，而 now 此刻还是 0xFFFFFFF1 这样的大数，条件立刻成立，函数在第一轮就误报超时。
+适用前提是流逝量不超过 2^32 个周期。对于本题（超时值最大 5000）这个前提远远满足。
+7. CHECK32 为什么必须是宏，代价是什么
+必须是宏的唯一理由是 __FILE__ 和 __LINE__ 需要在调用现场展开。
+这两个是预处理器的内置宏，展开结果取决于它们出现的位置。如果把取值动作写在 _check32 的函数体内，拿到的永远是 test_check.c 中那一行的位置，对定位失败点毫无用处——所有失败日志都会指向同一行。只有写在宏里，展开才发生在用例文件中，拿到的才是真正的失败位置。
+字符串化 #addr 同理，函数拿不到实参的源码文本。
+代价有四条。
+没有类型检查。传错参数类型不会在调用点报错，可能在展开后的某个位置报出莫名其妙的错误，也可能不报错而默默做隐式转换。
+不能取地址，不能作为函数指针传递，不能作为回调。宏不是一个实体。
+每个调用点各有一份展开后的代码，目标文件体积增大。对本题的规模无所谓，对大型工程需要考虑。
+调试器中不好单步。宏展开后的代码在源码里不存在对应的行，断点行为不直观。
+这些代价之所以可以接受，是因为本题的宏体很薄——只是把参数加上现场信息转交给一个真正的函数。实际的逻辑都在函数里，类型检查在函数签名处仍然生效，调试时也可以直接在 _check32 里下断点。这是"薄宏加厚函数"的标准设计，标准库的 assert 用的也是这个结构。
+8. 若先释放软复位再使能时钟会发生什么，先看什么波形
+现象取决于复位控制寄存器自身所在的时钟域。
+本题中 SRST_N 位于 SYSCTRL，而规格明确说明 SYSCTRL 时钟常开，所以写 SRST_N 这个动作本身能够完成，不会挂死。但复位的释放要在目标外设的时钟域里同步生效——复位释放沿需要被外设时钟采样。此时外设时钟尚未使能，没有时钟边沿，复位释放不会真正传播到外设内部的寄存器。
+随后使能时钟时，外设内部各个寄存器可能在同一个时钟沿上同时看到"复位已释放"，也可能因为复位释放路径上的同步级数不同而在不同时刻退出复位。后者会导致状态机进入非法状态、计数器初值错误等问题。表现出来通常是外设 ID 能读到（ID 常常是硬连线的常量，不依赖状态机），但功能寄存器行为异常——这种"看起来初始化成功了，实际上没有"的状态最难排查。
+如果复位寄存器本身位于被复位的时钟域内（很多真实 SoC 是这样），后果更直接：时钟未使能时访问该寄存器会导致总线无响应，处理器永久停顿，仿真日志停在那里不再前进。
+定位时最先看的波形：外设的时钟信号与复位信号的相对时序。具体看三件事——复位释放沿之后是否有足够数量的时钟边沿；复位释放是否经过了同步器；外设内部的状态机信号在退出复位时的取值是否为合法初态。
+正确顺序是先使能时钟、再释放复位、然后等待规格要求的稳定周期数。这个顺序在几乎所有 SoC 上都一样，是上电流程的通用规则。
+9. SoC 级重复做 RO 寄存器写测试能发现什么
+模块级验证确实已经覆盖了"写 RO 寄存器不生效"这个功能点，但模块级的激励是直接打在模块端口上的，它验证的是模块本身的行为。SoC 级重复做这件事，验证的是从 CPU 到该寄存器之间的整条路径，能发现以下模块级无法发现的问题。
+地址译码错误。写操作可能根本没有到达目标模块，而是落到了别的模块或者未映射区域。如果译码把两个地址映射到了同一个物理寄存器，写 ID 可能意外改掉了别的寄存器。这类问题只有在完整的地址映射下才会暴露。
+总线桥的属性传递错误。写使能、字节使能、传输类型这些信号在跨越总线桥、宽度转换器、时钟域转换桥时可能丢失或被错误改写。模块级测试直接驱动模块端口，跳过了所有这些中间环节。
+读写路径不一致。有可能写路径走了一条通路、读路径走了另一条，两条路径的地址译码实现不同。只做读测试或只做写测试都发现不了，必须"写了再读"。
+总线死锁与异常响应。对 RO 地址的写在某些总线协议下会产生错误响应（SLVERR 之类），如果互连或 CPU 的错误处理有问题，可能导致挂死。模块级测试中没有总线，这条路径完全未被覆盖。
+地址别名。地址译码只比较了部分地址位时，0x40000000 和 0x40001000 可能映射到同一个寄存器。配合完整的地址映射测试才能发现。
+更一般地说，SoC 级验证的价值不在于重复模块级的功能点，而在于验证"集成"本身——时钟、复位、地址、总线、中断这些连接关系。同一个功能点在两个层次上测试，考察的是完全不同的东西。
+10. write_field 用在含 W1C 位的寄存器上会出什么问题
+write_field 内部是读-改-写序列：读出整字，清除目标位段，填入新值，整字写回。
+问题出在最后的整字写回。读阶段取到的值中，那些 W1C 位如果为 1（表示有待处理的中断），写回时这个 1 被原样写了回去。而对 W1C 位来说，写 1 的含义是"清除"，于是这次写无意中清掉了那个中断状态。
+具体后果是中断丢失。更麻烦的是它的触发条件：只有在"软件修改该寄存器中某个 RW 位段"与"硬件置位某个 W1C 位"这两件事在时间上足够接近时才会发生。这意味着复现概率低、与负载相关、日志上没有任何异常——中断就是没来，而所有寄存器的值看起来都正常。这类 bug 通常要靠波形比对才能抓到。
+对于同时含 RW 位和 W1C 位的混合寄存器，正确的访问方式是不做读-改-写，而是构造一个完整的写值：
+uint32_t v = 0;
+v = FIELD_SET(v, MODE_MSB, MODE_LSB, mode);   /* RW 位段填目标值 */
+v = FIELD_SET(v, DIV_MSB,  DIV_LSB,  div);
+/* W1C 位段保持 0，写 0 对 W1C 无任何效果 */
+write32(addr, v);
+关键在于从 0 开始构造而不是从读回值开始。这样 W1C 位段天然是 0，不会触发清除。
+代价是必须知道所有 RW 位段的当前期望值——不能依赖"保持原值"这个便利。实践中的做法是在软件里维护一份影子寄存器（shadow register），保存所有 RW 位段的当前配置值，每次修改时基于影子值构造新的写入值，而不是读硬件。
+这也说明了为什么 hal.h 里必须写明这条约束：write_field 的名字和签名看不出任何危险，不写明约束，调用者一定会在 IRQ_STAT 上用它。
+11. 禁止 / 和 % 的真实原因
+直接原因是目标核可能没有硬件除法器。Cortex-M0、不带 M 扩展的 RISC-V、8 位 MCU 都属于这一类。
+在这些核上，源码里的一个 / 会被编译成对 libgcc 中 __udivsi3 或 __aeabi_uidiv 的函数调用。裸机工程通常不链接 libgcc，结果是链接阶段报 undefined reference——而且报错位置指向一个源码里根本没写过的符号名，第一次遇到会相当困惑。
+即使链接了 libgcc，代价也不小：一次 32 位除法是 32 轮移位减法，约 150 周期，还会拉入数百字节的代码。在只有几 KB ROM 的场景下这是实实在在的成本。
+更深一层的原因是可预测性。验证代码中的延时和超时必须有确定的周期数，而除法的执行时间在某些实现上是数据相关的（被除数小时提前退出）。把一个执行时间不确定的操作放进延时路径，延时本身就不确定了。
+需要澄清两点边界。
+编译期常量折叠不受限制。ARRAY_SIZE 中的 sizeof(a)/sizeof(a[0]) 两个操作数都是编译期常量，这个除法在编译期就被折叠成一个立即数，运行时不存在任何除法指令。
+2 的幂的除法也不受限制，因为它会被编译成移位。但为了避免逐个判断（以及有符号数的向零取整与算术右移的差异），规范直接要求写成移位形式。
+本题中真正需要动脑的地方是 sim_print_dec32，它的除数是 10 的幂。用减法表解决，见 2.8。
+12. 写入 FINISH 魔数后为什么必须阻止后续总线访问
+SIM_CTRL.FINISH 的写入会触发测试平台结束仿真。但"触发"和"实际停止"之间存在延迟——测试平台需要若干个周期来处理这个事件、关闭波形文件、打印收尾信息。
+在这段时间里，CPU 仍在执行指令。如果 test_finish 写完魔数就返回了调用者，CPU 会继续执行 main 里的 return 0，然后跳到 C 运行时的收尾代码，而裸机环境下那里往往是未初始化的内存或者根本不存在的地址。
+可能在日志里看到的现象：
+仿真结束之后又出现了额外的日志输出，使得 PASS 标识不是最后一行，回归脚本按"最后一行"做匹配时会失配。
+出现总线错误、访问未映射地址的告警，混在正常的收尾日志里，让人以为用例有问题。
+CPU 跑飞后执行随机数据，可能恰好写到某个外设寄存器，产生误导性的信号活动，波形上看起来像设计在做奇怪的事。
+最坏的情况是跑飞后又写了一次 FINISH，而且写的是另一个魔数——PASS 之后又来一个 FAIL，或者反过来，仿真结果变得不确定。
+所以写完魔数后必须立即进入不产生任何总线访问的状态。标准做法是死循环：
+for (;;) {
+    COMPILER_BARRIER();
+}
+循环体用 COMPILER_BARRIER 而非空语句，是为了防止编译器把空的无限循环优化掉（C11 对无副作用的无限循环有特殊规定，编译器可以假定它会终止，进而做出意外的优化）。COMPILER_BARRIER 不生成任何指令，因此不产生总线访问，同时它的 memory clobber 让编译器认为循环体有副作用，不敢删除。
+另一个做法是执行 WFI 指令让 CPU 进入等待状态，效果更干净，但需要架构相关的内联汇编。
+13. g_err_cnt 为什么声明为 volatile
+先给结论：在本题范围内不必要，在后续加入中断的练习中必要，但现在就加上是正确的选择。
+本题范围内不必要的理由：g_err_cnt 只被主程序流修改和读取，没有中断处理函数，没有第二个执行线索，没有 DMA 或其他硬件主体会去改它。编译器把它缓存在寄存器里完全不影响正确性。
+后续练习中必要的理由：一旦加入中断，中断服务例程里会调用检查函数，于是 g_err_cnt 在主程序流看来会"自己发生变化"。考虑下面的代码：
+while (g_err_cnt == 0) {
+    /* 等待中断里的检查报错 */
+}
+没有 volatile 时，编译器看到循环体不修改 g_err_cnt，会把读提到循环外，变成死循环。这与 1.11 中描述的硬件寄存器轮询问题完全同构。
+现在就加上的理由有三条。
+成本为零。这个变量不在任何性能敏感路径上，它只在检查失败时被修改，而检查失败本身就是低频事件。多一次内存访问不影响任何东西。
+语义正确。volatile 在这里表达的是"这个变量可能被当前控制流之外的东西修改"，这正是错误计数器的设计意图——它是一个全局状态，任何执行上下文都可能更新它。加上 volatile 是在声明处把这个意图写清楚。
+防止将来出错。加入中断的那一次改动中，没有人会想起回头去给这个变量加 volatile。而缺少它造成的 bug（死循环、计数丢失）又是最难定位的那一类。
+需要强调 volatile 并不提供原子性。如果中断和主程序流同时做 g_err_cnt++，这个读-改-写序列可能丢失更新。真正的并发安全需要关中断保护或原子指令，volatile 只保证"每次访问都真的发生"，不保证"访问不被打断"。在中断练习中这一点需要单独处理。
+14. 地址类型用 uint32_t 而不是指针的好处与代价
+好处有六条。
+地址可以参与算术运算而不受指针算术规则干扰。REG_ADDR(base, ofs) 直接写成加法即可。如果 base 是 uint32_t * 类型，base + ofs 会被解释为偏移 ofs 个 uint32_t（即 4*ofs 字节），而寄存器偏移表通常是以字节为单位给出的，两者不一致必然出错。
+类型统一。所有地址都是同一个类型，可以放进数组、作为函数参数传递、与常量比较，不需要任何 cast。如果用指针类型，uint32_t * 和 uint8_t * 之间的互转会在代码里散落大量 cast。
+避免严格别名（strict aliasing）问题。通过不同类型的指针访问同一块内存在 C 标准下是未定义行为，-O2 下编译器会基于别名假设做优化。把地址保持为整数，只在最后一刻（hal.c 内部）构造指针并立即解引用，可以把这个风险限制在一处。
+强制分层。地址是整数意味着上层代码拿到它也做不了什么——不能解引用，只能传给 hal 层。这在类型层面保证了"指针构造只出现在 hal.c"这条规范，而不是靠人工审查。
+可以表达非法地址和特殊值。0 作为地址在指针语义下是空指针，有特殊含义；作为 uint32_t 它就是地址 0，在本题中正是 ROM 的基地址。
+便于打印和比较。uint32_t 可以直接用十六进制打印，与规格文档中的地址表一一对照。
+放弃的东西有四条。
+失去编译器的类型检查。把一个 UART 的地址传给 SPI 的访问函数，编译器不会报错。用不同的指针类型（或者包装成不同的结构体类型）本可以在编译期发现这类错误。
+失去寄存器结构体的便利。另一种常见风格是把一组寄存器定义成结构体，通过成员名访问：
+typedef struct {
+    volatile uint32_t ID;
+    volatile uint32_t VERSION;
+    ...
+} sysctrl_t;
+
+#define SYSCTRL ((sysctrl_t *)SYSCTRL_BASE)
+SYSCTRL->CFG = value;
+这种写法更简洁，有成员名提示，偏移由编译器计算不会算错。代价是必须依赖编译器的结构体布局（要求无填充、顺序与地址一致），且不便于做统一的访问封装（每个访问点都是直接解引用，无法插入日志或检查）。
+在 64 位地址空间下不适用。uint32_t 装不下 64 位地址，需要改成 uint64_t 或 uintptr_t。本题的 SoC 是 32 位地址空间，这个限制不存在，但移植时要注意。
+失去 const 修饰的表达能力。指针类型可以用 const volatile uint32_t * 表达"只读寄存器"，整数类型表达不了这个区别，RO 寄存器被误写只能靠人工检查或运行时测试发现。
+权衡结论：在验证代码这个场景下，整数地址的收益大于代价。验证代码需要对任意地址做访问（包括故意访问非法地址做异常测试），需要把地址当数据处理（存进表里批量检查），需要严格的分层——这些都是整数地址的强项。而结构体风格更适合产品固件的驱动层，那里的访问模式固定，类型安全的价值更高。
+第七部分 实践中的典型失分
+以下是本轮练习中实际出现的错误，按性质归类。它们的共同特点是都不会被编译器拦住。
+7.1 结论恒为通过
+检查函数里漏掉 g_err_cnt++。整套框架的结论永远是 PASS，无论设计对错。这是验证代码特有的、也是最严重的一类错误——它不是"测试没跑对"，而是"测试在撒谎"。
+同类的还有：判断通过时用"没有出现 FAILED"作为依据，于是仿真挂死、镜像没加载这些情况全部被判成通过。
+识别方法：任何验证代码写完之后，必须做一次反向验证——故意改错一个期望值，确认测试确实报 FAIL。没做过这个验证的检查框架不能信任。
+7.2 恰好能跑对的写法
+缺整体括号的地址宏（SYSCTRL_BASE+OFS 没有外层括号），在直接使用时结果正确，在参与指针转换时结果全错。
+缺 volatile 的寄存器访问，-O0 下正常，-O2 下轮询死循环。
+有符号左移溢出，gcc 碰巧给出期望值，换个编译器或开 sanitizer 就暴露。
+这类写法的危险在于测试通过了，而通过的原因是巧合。它们会一直潜伏到某次优化等级调整、编译器升级或者代码被复制到另一个场景时才发作，那时距离写下它的时刻已经很远。
+7.3 规则知道但执行不稳定
+宏参数括号：对 msb 和 lsb 加了，对 val 漏了。
+运算符优先级：while (mask & 1 == 0) 写错，而同一文件里 while ((read32(addr) & mask) != expect) 写对了。
+这类失误的根源不是不知道规则，而是把规则当成了"需要逐个判断是否适用"的东西。判断就有出错概率，而出错的那次往往恰好编译器不管。
+对策是把规则改成无条件的：所有宏参数一律加括号，所有位运算与比较混用时一律加括号。多打几个字符，换掉一整类需要动脑的决策。
+7.4 常量取值未回到规格核对
+超时值设成 100 和 200，而规格明确写着 pll_lock 需要约 500 个周期。结果是轮询必然超时，测试必然 FAIL，而 RTL 完全正常。
+复位释放等待取成 16，正好是规格给的下限临界值，没有留任何余量，而 delay_cycles 的实现存在粒度误差。
+这类问题的后果是"测试本身的 bug"，比设计 bug 更浪费时间——因为所有人会先去查设计。
+对策是每个时序常量在定义时都写一条注释，注明它来自规格的哪一条、取了多少倍余量。
+7.5 命名方向与层级
+把 SYSCTRL.CLK_EN[0] 命名为 UART0_CLK_EN。那个位物理上属于 SYSCTRL，不属于 UART0。宏是全局名字空间，命名方向反了会在模块增多时造成混乱。
+偏移宏不带模块前缀（ID_OFS、STATUS_OFS），加入第二个模块时必然冲突。
+用 _DFT 表示复位值。DFT 在 IC 行业是 Design For Test 的标准缩写，必然被误读，应当用 _RST。
+把共用布局的前缀写成 UART_SPI_，这是在枚举当前的使用者，再接一个 I2C0 这个名字就在撒谎。应当用 PERIPH_ 这类描述"这一类 IP 的共用布局"的名字。
+7.6 接口约定缺失的连锁代价
+跳过 hal.h 的三条注释约定，看起来只是少写了几行注释，实际后果是：实现 poll_until 时写了一半"把 expect 右对齐"的代码又放弃了，留下未初始化的变量；实现 _check_field 时又要重新决定一次对齐方式；两处决定如果不一致，只有在多位位段上才会暴露。
+接口约定不是文档工作，它是设计决策的记录。决策没做，实现时每个人（包括写代码的自己）都要重新做一次，而多次决策很难保持一致。
