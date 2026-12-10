@@ -1,0 +1,264 @@
+---
+name: uvm-agent-build
+description: 
+  Generate UVM verification agent/utils by calling local env_gen.py script.
+  Use when the user needs to create UVM agents for a design module,
+  including transaction, interface, driver, monitor, sequencer, and sequence files.
+  Do NOT use for compilation, simulation, or whole UVM env generation.
+---
+
+# UVM 环境构建
+
+从xx_verification_input.json配置文件驱动本地 `env_gen.py` 生成 UVM 验证环境，并填充设计特定的 TODO。
+
+**CRITICAL — 开始任何工作前，必须先读取 `<design_name>_verification_input.json` 获取必要信息。**
+
+## 边界
+
+- 只在 `verification/` 目录下的 `utils/` 子目录下<design_name>_verification_input.json提到的模块目录下修改代码
+- 禁止修改 `verification/common/`，优先用继承（extend）class扩展
+- 必须修改common目录下的代码时，仅在报告中记录让用户手动修改（以下涉及到“在报告中记录”均指同一报告）
+- 禁止修改 RTL 源代码和spec文档
+- 如目标目录已存在：警告用户，禁止覆盖原文件
+- 不负责 EDA 工具编译验证
+- 使用本地 `script/env_gen.py` 生成模板
+- 禁止通过RTL推断接口时序，RTL只用于 interface 中接口信号声明
+- 所有代码依据spec生成，禁止猜想或假设接口时序、随机变量约束等的行为
+- spec 中缺少明确描述的项，在报告中记录
+- **填充 driver、monitor 前必须完成 spec 图片解析**：如果是doc-EMF格式先转换成PNG格式，提取时序图中的信号名、位宽标注、时序、数据结构说明
+- 不能通过图形识别出时序时通知用户
+
+## 输入
+
+| 项 | 必需 | 来源 |
+|----|------|------|
+| xx_verification_input.json | 是 | 用户提供的项目基本信息 |
+| xx模块设计文档.docx/doc | 是 | <design_name>_verification_input.json 或用户提供的等价物 |
+| xx模块测试点及用例.xml/xlsx | 是 | <design_name>_verification_input.json 或用户提供的等价物 |
+| env_gen.py | 是 | `script/env_gen.py`（本地脚本），路径由json提供 |
+| uvm_templates/ | 是 | `script/uvm_templates/`（本地模板目录），路径由json提供 |
+
+### 输入验证
+
+开始前，验证：
+- `<design_name>_verification_input.json` 存在且有必需字段：`design_name`、`project_config`、`design_spec`、`verification_spec`、`rtl`、`env_config`，如缺必需字段，向用户报告并建议用户检查<design_name>_verification_input.json文件
+- `script/env_gen.py` 存在且可执行
+- `script/uvm_templates/` 目录存在且含 `agent_utils/`、`block/`、`common/` 子目录
+- 如缺必需字段，向用户报告
+
+
+## 工作流程
+
+### 步骤 0: 代码环境检查
+
+检查和学习环境是否有公共或已经存在的可以复用代码
+1. 检查`verification/utils`是否有已经存在的与<design_name>_verification_input.json中相同agent相关的代码，如存在，跳过步骤2和3中生成agent的部分，仅根据spec需要在保留现有代码结构的基础上进行修改，并在报告中记录修改和补充的部分
+2. 检查`verification/common`目录下的所有代码，是否有可以复用的代码，如有要在验证环境代码生成中复用或继承使用
+
+### 步骤 1：确定 master/slave agent 拓扑
+
+对 `xx_verification_input.json` 中每个接口分类：
+
+| 问题 | 答案 → 决策 |
+|------|-------------|
+| TB 需要主动驱动此接口吗？ | 是 → master agent（driver + sequencer + monitor） |
+| TB 只观察此接口吗？ | 是 → slave agent（slave_driver + monitor） |
+| 是双向但 DUT 发起的？ | master agent，sequence 控制何时响应 |
+| 是否使用商用VIP的通用接口 | 是 → 确定接口方向但不通过env_gen.py生成agent代码框架 |
+
+
+### 步骤 2：准备 env_gen.py 输入参数
+
+从 `xx_verification_input.json` 提取 `env_gen.py` 所需交互输入：
+- 需要生成的agent数量（master agent数量 & slave agent数量）
+- **master agent 列表**（每个 agent 的名称，如 `fir2wdu_agent`、`tx_top_in_agent`）
+- **slave agent 列表**（每个 agent 的名称，如 `fir2wdu_agent`、`tx_top_out_agent`）
+
+
+### 步骤 3：调用 env_gen.py 生成环境骨架
+
+**强制使用 argparse 非交互模式**，禁止通过 stdin 管道喂入交互输入
+
+在 `verification/` 目录下执行：
+
+```shell
+cd $PRJ_VER_PATH/
+# 仅生成 agent（本 skill 默认路径）
+python3 ../script/env_gen.py \
+    --mode 2 \
+    --master_agent_list <mst_name1> <mst_name2> ... \
+    --slave_agent_list  <slv_name1> <slv_name2> ...
+```
+
+完整环境模式（生成 block/env + tc + th + cfg + agent_utils）：
+
+```shell
+python3 ../script/env_gen.py \
+    --mode 1 \
+    --master_agent_list <mst_name1> ... \
+    --slave_agent_list  <slv_name1> ... \
+    --env_name <env_name>
+```
+
+参数说明：
+
+| 参数 | 必需 | 说明 |
+|------|------|------|
+| `--mode {1,2}` | 是 | 1=完整环境；2=仅 agent_utils |
+| `--master_agent_list NAME...` | 二选一 | master agent 名列表，空格分隔（也支持逗号） |
+| `--slave_agent_list NAME...` | 二选一 | slave agent 名列表 |
+| `--master_agent_num N` | 否 | 校验用，必须等于 list 长度，不一致脚本退出非 0 |
+| `--slave_agent_num N` | 否 | 同上 |
+| `--env_name NAME` | mode 1 必填 | 环境/block 名 |
+
+执行前自检：
+- 目标 `utils/<agent>_agent_utils/` 不存在（已存在则脚本会跳过该 agent 的生成，不覆盖）
+- `<design_name>_verification_input.json` 提供的 agent 名符合 `[a-zA-Z_][a-zA-Z0-9_.]*` 标识符规则，否则脚本退出非 0
+- 命令退出码为 0 才能进入步骤 4；非 0 时读取 stderr 报错并修正后重跑
+
+生成完成后，`env_gen.py` 会创建以下目录结构：
+
+```
+verification/
+├── utils/
+    └── <agent>_agent_utils/  # 每个 agent 的 transaction, interface, driver, slave_driver, monitor, sequencer, sequence, agent, *_cfg, monitor_fcov, dec, agent_utils.list
+```
+
+### 步骤 3.5：Spec 图片解析
+
+1. 从 spec docx 中提取所有图片（PNG/JPEG 直读，EMF 需转换为 PNG）
+2. 识别时序图中的：
+   - 信号名称和位宽标注
+   - 信号类型（脉冲 vs 电平）
+   - 信号间的时序关系（延迟、持续、错开）
+3. 识别数据表格中的数据长度和结构
+4. 图片解析结果与文字描述冲突时，选择文档中的文字说明并在报告中记录冲突
+
+### 步骤 4：填充设计特定 TODO
+
+`env_gen.py` 生成的文件中含 `TODO` 标记，需根据设计和验证spec文档填充：
+
+| 文件 | TODO 内容 | 数据来源 |
+|------|----------|---------|
+| `utils/<agent>_agent_utils/dec.sv` | 宏定义、参数常量 | 设计功能规格 |
+| `utils/<agent>_agent_utils/transaction.sv` | 字段声明、约束、`do_compare`、`convert2string` | 设计功能规格 |
+| `utils/<agent>_agent_utils/interface.sv` | 信号声明、clocking block、modport | 接口协议时序 |
+| `utils/<agent>_agent_utils/driver.sv` | 驱动逻辑、`drive_transaction` 任务 | 接口协议时序 |
+| `utils/<agent>_agent_utils/driver_cfg.sv` | driver 配置参数 | 接口协议时序 |
+| `utils/<agent>_agent_utils/slave_driver.sv` | 从响应逻辑 | 接口协议时序 |
+| `utils/<agent>_agent_utils/slave_driver_cfg.sv` | slave_driver 配置参数 | 接口协议时序 |
+| `utils/<agent>_agent_utils/monitor.sv` | 采集逻辑、事务打包 | 接口协议时序 |
+| `utils/<agent>_agent_utils/monitor_cfg.sv` | monitor 配置参数 | 接口协议时序 |
+| `utils/<agent>_agent_utils/monitor_fcov.sv` | covergroup 定义、覆盖率采样点 | 设计功能规格 |
+| `utils/<agent>_agent_utils/agent.sv` | 组件实例化、`build_phase`（按 is_active 创建 driver/sequencer）、`connect_phase` | 环境配置 |
+| `utils/<agent>_agent_utils/agent_cfg.sv` | is_active 配置、virtual interface 句柄 | 环境配置 |
+| `utils/<agent>_agent_utils/sequencer.sv` | 参数传递、sequence 仲裁配置 | 环境配置 |
+| `utils/<agent>_agent_utils/sequence.sv` | `body()` 任务、激励发送逻辑 | 设计功能规格 |
+| `utils/<agent>_agent_utils/agent_utils.list` | 文件列表维护 | 自动生成 |
+
+代码填充规则：
+- 所有功能和断言覆盖率相关代码用 `ifdef ASSERT_ON` 包裹
+- sv类型的文件中禁止使用中文，包括注释
+- 新添加的函数下备注功能
+- 每个 `function` 建议不超过30行有效代码，非必要不超过60行有效代码
+- 每个 `task` 建议不超过50行有效代码，非必要不超过100行有效代码
+- 最多3层嵌套
+
+- dec 中添加 agent 所有parameter和宏定义
+- interface 中添加时序断言和断言覆盖率，断言检查内容参考验证spec要求
+
+- agent 不负责对静态信号建模，静态信号由顶层环境 `dut_cfg` 负责
+- transaction 对操作数据和操作类型建模
+- transaction 根据语义不对由 `driver` 负责填充的非随机控制信号建模
+- transaction 可以对随事务变化的控制信号属性如`信号间隔`建模
+- 使用事务级抽象（Transaction-Level Modeling）。所有数据包、突发传输（Burst）必须封装为包含数组/队列的完整 Packet/Transaction
+
+- 每个 driver 和 monitor 有二次复位恢复和异常恢复能力
+- 每个 driver 和 monitor 使用的变量和参数从 transaction 和 cfg 中获取
+- 因为 agent 可能既被用作 master 又被用作 slave ，因此 master_agent 和 slave_agent 都要把 driver、slave_driver、sequence填充完整
+- 禁止将 sequence 和 driver 设计成基于单时钟周期的逐拍触发模式
+- 握手协议的时序逻辑完全封装在 driver 和 monitor 中，sequence 不负责时序构建
+
+
+### 步骤 5：component 完整性检查
+
+声明输出就绪前运行自检：
+
+| 检查 | 条件 | 自动修复 |
+|------|------|----------|
+| 每个 master agent 有 driver + sequencer + monitor | 缺失 → | 询问用户 |
+| 每个 slave agent 有 slave_driver + monitor | 缺失 → | 询问用户 |
+| 每个 agent 的 transaction.sv 有字段声明 | TODO 未填充 → | 根据设计功能规格填充 |
+| 所有 driver 和 monitor 在 clocking_block 下采样 | 违反 → | 修改或不能在cb下采样的在报告中说明 |
+| 所有 `uvm_component_utils` / `uvm_object_utils` 存在 | 缺失 → | 补充 |
+| 所有变量有 UVM field automation 宏注册且类型正确 | 缺失 → | 补充 |
+| 所有 `raise_objection` 都有 `drop_objection` | 缺失 → | 补充 |
+| `agent_utils.list` 包含所有 agent 代码文件 | 缺失 → | 补充 |
+| spec 含图片但未解析 | 是 → | 解析图片后修改代码 |
+
+## 输出
+
+| 项 | 路径 |
+|----|------|
+| UVM 环境代码 | `verification/block/<env>/**/*.sv` |
+| Agent 工具库 | `verification/utils/<agent>_agent_utils/*.sv` |
+| 编译文件列表 | `verification/block/<env>/cfg/*.f` |
+| Makefile（py脚本自动生成） | `verification/block/<env>/sim/Makefile` |
+| 回归脚本（py脚本自动生成） | `verification/block/<env>/cfg/regress.pl` |
+| 波形脚本（py脚本自动生成） | `verification/block/<env>/cfg/wave.do` |
+| 环境生成报告 | `verification/utils/<agent_name>/<agent_name>_agent_report.json` |
+| 函数功能说明 | `verification/utils/<agent_name>/<agent_name>_agent_usage.md` |
+
+函数功能说明包含所有新产生的函数功能说明，包括：
+- 每个函数的功能描述
+- 每个函数的参数和返回值
+
+## 自纠正
+
+- 步骤 5 检查表在输出前是强制的
+- 如有自动修复的检查失败：应用修复，重跑检查
+- 如无自动修复的检查失败：向用户报告具体文件 + 行
+- 最多 3 轮自纠正；之后带警告输出
+
+**升级触发**：以下任一情况产出 `verification/block/<env>/<agent_name>_agent_report.json`：
+- 修改了现有的utils代码
+- 需要修改 utils/<agent_name>_agent_utils 以外的代码
+- 输入spec不满足生成环境的要求（如缺少必要的接口信号和时序）
+- 接口端口功能无法从spec解析（信号位宽模糊）
+
+## 失败策略
+| 失败场景 | 处理方式 |
+|---------|---------|
+| spec 文件不存在 | 终止进程，向用户报告，要求提供正确路径 |
+| env_gen.py 退出码非0 | 读取 stderr，修正参数后重跑 |
+| env_gen.py 超时（>60s） | 终止进程，报告超时，建议用户检查脚本 |
+| spec 图片无法解析 | 暂停进程，向用户报告，提供失败原因，要求用户提供处理办法 |
+
+
+## 标准参考
+
+- IEEE 1800.2-2020：component 层次、factory、config_db、phase、TLM
+- IEEE 1800-2017：interface、modport、virtual interface
+- UVM Cookbook（Mentor/Siemens）：agent 架构
+- Verification Academy：环境拓扑最佳实践
+
+## 参考
+
+
+### 本地模板说明
+
+本 skill 使用项目内 `script/uvm_templates/` 作为模板源。模板占位符约定：
+- `MNAME`：模块/环境名（如 `fir`）
+- `MST`：master agent 名（循环替换）
+- `SLV`：slave agent 名（循环替换）
+- `` `MASTER_BEGIN/END ``、`` `SLAVE_BEGIN/END ``、`` `MASTER_SLAVE_BEGIN/END ``：代码块标记，由 `env_gen.py` 展开
+
+模板文件命名：
+- `agent_utils/`：`transaction.sv`、`interface.sv`、`driver.sv`、`slave_driver.sv`、`monitor.sv`、`sequencer.sv`、`sequence.sv`、`agent.sv`、`*_cfg.sv`、`monitor_fcov.sv`、`dec.sv`、`agent_utils.list`
+- `block/env/`：`env.sv`、`env_def.sv`、`env_cfg.sv`、`virtual_sequencer.sv`、`rm.sv`、`rm_cfg.sv`、`rm_fcov.sv`、`checker.sv`、`checker_cfg.sv`、`dut_cfg.sv`、`env.list`
+- `block/th/`：`testbench.sv`、`harness.sv`
+- `block/tc/tc_lib/`：`base_test.sv`、`test.sv`、`tc_lib.list`
+- `block/tc/seq_lib/`：`base_sequence.sv`、`msequence.sv`、`seq_lib.list`
+- `block/cfg/`：`env.f`、`tb.f`、`dut.f`、`sim.mk`、`wave.do`、`regress.pl`、`regress_tc_list`
+- `block/sim/`：`Makefile`
+- `common/`：`env_common_file.list`、`env_common_define.sv`、`env_common_dec.sv`
