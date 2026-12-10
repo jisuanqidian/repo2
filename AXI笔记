@@ -1,0 +1,233 @@
+Synopsys AMBA AXI VIP 速查笔记
+SVT VIP R-2020.12 / UVM
+来源：/data/edatools/synopsys/dw_home/vip/svt/amba_svt/R-2020.12/doc/
+ 
+1  一句话定位
+这是一套 Synopsys 官方的 UVM 验证 VIP（Verification IP），把 AXI 协议的主机/从机/互联/系统监控都做成了现成的 UVM 组件。你不需要自己写 AXI 的 driver 和 monitor，只需要：配置它 → 挂上接口 → 写 sequence 发激励 → 收 analysis port 的数据做比对。
+支持 AXI3、AXI4、AXI4-Lite、AXI4-Stream、ACE、ACE5（早期版本），UVM 1.1d / 1.2 认证。AXI 的 master 和 slave sequence 是明文源码，可以照着改。
+2  这套资料在哪、有什么
+2.1  目录结构
+R-2020.12/
+  axi_master_svt/  axi_slave_svt/  axi_system_env_svt/    <- 源码（含 include/ 和 src/）
+  axi_master_agent_svt/  axi_slave_agent_svt/
+  axi_interconnect_svt/  axi_system_monitor_svt/  axi_lp_master_agent_svt/
+  doc/                                                     <- 文档都在这里
+  examples/sverilog/tb_axi_svt_uvm_*                        <- 13 个可直接跑的示例
+2.2  doc 目录下的 AXI 相关文件（重要）
+•	UVM User Guide：axi_svt_uvm_user_guide.pdf —— 主手册，8 章，最该读的
+•	Getting Started：axi_svt_uvm_getting_started.pdf —— 一份 14 页的接入流程，先读这个
+•	FAQ：amba_axi_svt_faq.pdf —— 30 多个实际踩坑问答，含延迟字段逐个解释
+•	Class Reference：axi_svt_uvm_class_reference/html/ —— 类参考，2.5 GB / 189 个 HTML，查字段用，不要通读
+•	检查清单：axi_ace_protocol_check_list.txt —— 441 行，协议检查项清单
+•	性能：axi_performance_metrics_supported_through_Verdi.pdf —— 性能指标
+•	验证计划：VerificationPlans/ —— AXI3/4 和 ACE 的验证计划模板，可直接拿来当 checklist
+•	示例：examples/sverilog/tb_axi_svt_uvm_basic_sys/ —— 最基础的例子，从这里开始改
+3  接入流程（Getting Started 的核心）
+整个接入就五步，每步都很短。
+第 1 步：include 和 import
+`include "uvm_pkg.sv"
+`include "svt_axi.uvm.pkg"
+`include "svt_axi_if.svi"      // 顶层 AXI 接口
+
+import uvm_pkg::*;
+import svt_uvm_pkg::*;
+import svt_axi_uvm_pkg::*;
+第 2 步：实例化接口，接时钟和复位
+svt_axi_if axi_if();
+assign axi_if.common_aclk       = sys_clk;    // 所有端口共用一个时钟
+assign axi_if.master_if[0].aresetn = rstn;
+assign axi_if.slave_if[0].aresetn  = rstn;
+
+dut dut_inst(axi_if);                          // DUT 也接这个接口
+
+uvm_config_db#(svt_axi_vif)::set(uvm_root::get(),
+    "uvm_test_top.env.axi_system_env", "vif", axi_if);
+如果要每个端口用独立时钟，把 common_clock_mode 设成 0，然后各端口分别接 aclk。
+第 3 步：建配置类，指定 master/slave 数量和位宽
+class cust_svt_axi_system_configuration extends svt_axi_system_configuration;
+  function new(string name = "cust_svt_axi_system_configuration");
+    super.new(name);
+    this.num_masters = 1;
+    this.num_slaves  = 1;
+    this.create_sub_cfgs(1, 1);          // 必须先设数量再建 port cfg
+
+    this.master_cfg[0].data_width = 256;
+    this.slave_cfg[0].data_width  = 256;
+    this.master_cfg[0].id_width   = 4;
+    this.slave_cfg[0].id_width    = 4;
+  endfunction
+endclass
+第 4 步：在 env 里 build 出 system env 并递配置
+axi_system_env = svt_axi_system_env::type_id::create("axi_system_env", this);
+
+cfg = cust_svt_axi_system_configuration::type_id::create("cfg");
+uvm_config_db#(svt_axi_system_configuration)::set(this, "axi_system_env", "cfg", cfg);
+第 5 步：在 test 里挂 sequence
+// master 用 main_phase，slave 用 run_phase
+uvm_config_db#(uvm_object_wrapper)::set(this,
+  "env.axi_system_env.master*.sequencer.main_phase",
+  "default_sequence", axi_master_wr_rd_sequence::type_id::get());
+
+uvm_config_db#(uvm_object_wrapper)::set(this,
+  "env.axi_system_env.slave*.sequencer.run_phase",
+  "default_sequence", axi_slave_mem_response_sequence::type_id::get());
+注意 active slave 必须在 run_phase 里挂一个 slave response sequence，否则它会一直不回响应，仿真挂着不动 —— 这是最常见的“跑不起来”原因。
+3.1  编译选项（少一个都编不过）
++incdir+.../include/sverilog
++incdir+.../src/sverilog/vcs          （或 ncv / mti）
+
++define+SVT_UVM_TECHNOLOGY
++define+UVM_PACKER_MAX_BYTES=1500000
++define+UVM_DISABLE_AUTO_ITEM_RECORDING
++define+SYNOPSYS_SV
++define+SVT_AXI_INCLUDE_USER_DEFINES   （仅当你要覆盖默认常量时才需要）
+运行期不需要 VIP 专属参数，只要 +UVM_TESTNAME=xxx。
+4  组件结构
+svt_axi_system_env                     ← 顶层，按配置自动建出下面的东西
+ ├─ master[n]  : svt_axi_master_agent
+ │     ├─ sequencer      （你往里塞 sequence）
+ │     ├─ driver         （把 transaction 打成 AXI 波形）
+ │     └─ port monitor   （抓波形，做协议检查，出 analysis port）
+ ├─ slave[n]   : svt_axi_slave_agent
+ │     ├─ sequencer / driver / port monitor
+ │     └─ svt_mem 内置存储器（可后门读写）
+ ├─ interconnect          （多 master 多 slave 的路由，含 snoop 逻辑）
+ └─ system monitor        （跨 master/slave 的系统级检查）
+
+三个 agent 也能脱离 system env 单独例化（standalone 模式）
+4.1  active / passive 的区别
+•	active：产生激励、驱动信号，同时做覆盖率和协议检查。
+•	passive：只采样信号，不驱动；仍然做协议检查、覆盖率，slave 的存储器仍随总线数据更新。
+4.2  两个 analysis port 的区别（最实用的一点）
+•	item_started_port：事务刚发起时送出（事务对象还没跑完）
+•	item_observed_port：事务完全结束时送出（已填充完整状态字段），接 scoreboard 用这个
+两个端口在 active 和 passive 模式下都有。system monitor 和 interconnect 的端口另有 svt_axi_ic_master_transaction / svt_axi_ic_slave_transaction 类型。
+5  三个配置类（只需记住各自管什么）
+5.1  svt_axi_system_configuration —— 系统级
+•	num_masters / num_slaves：几个主几个从
+•	create_sub_cfgs(n_m, n_s)：必须在设完数量之后调，它才建出 master_cfg[] / slave_cfg[]
+•	master_cfg[] / slave_cfg[]：各端口配置对象数组
+•	common_clock_mode：1=共时钟（默认），0=各自时钟
+•	enable_xml_gen / pa_format_type：给 Protocol Analyzer 出 XML 或 FSDB
+•	num_lp_masters：低功耗接口的数量，必须在 create_sub_cfgs 之前设
+5.2  svt_axi_port_configuration —— 每个端口一份
+•	active_passive：ACTIVE 还是 PASSIVE
+•	axi_interface_type：AXI3 / AXI4 / AXI4_LITE / AXI_ACE
+•	data_width / id_width / addr_width
+•	protocol_checks_enable：协议检查开关，默认开
+•	reset_type：复位时怎么处理未完成事务，见第 8 节
+•	reordering_algorithm：改成 RANDOM 可产生乱序返回
+•	memory_update_for_read_xact_enable：passive slave 是否用读回数据更新影子存储器
+•	read_data_chan_idle_val：空闲时数据通道驱动什么值（INACTIVE_CHAN_LOW_VAL = 驱动 0）
+•	enable_xml_gen / pa_format_type：本端口是否出协议文件
+5.3  静态 vs 动态配置
+静态参数（master/slave 数量、位宽、地址宽度）建好之后不能改；动态参数（超时值等）可以随时改。想中途改配置，调 reconfigure()。
+6  事务类
+•	svt_axi_transaction：所有事务的基类，含 addr / data / burst_type / burst_length / 各种延迟
+•	svt_axi_master_transaction：master 侧事务，从 master 的 analysis port 出来
+•	svt_axi_slave_transaction：slave 侧事务，含 rresp[] / bresp / 各种 ready 延迟
+•	svt_axi_snoop_transaction / svt_axi_master_snoop_transaction：ACE 的 snoop 事务
+•	svt_axi_ic_master_transaction / svt_axi_ic_slave_transaction：interconnect 端口上的事务
+6.1  master 事务里最常用的字段
+xact_type       READ / WRITE
+addr            地址
+burst_type      INCR / FIXED / WRAP
+burst_size      每拍字节数（2 的幂）
+burst_length    拍数
+addr_valid_delay     AWVALID/ARVALID 延迟几拍
+data_before_addr     写事务的数据是否先于地址到达
+6.2  状态字段（用于日志定位卡在哪一步）
+每个事务有三组状态：addr_status（地址相）、data_status（数据相）、write_resp_status（写响应相）。取值：
+•	INITIAL：valid 和 ready 都低 —— 还没开始
+•	ACTIVE：valid 高、ready 低 —— 已发起但未被接受
+•	ACCEPT：valid 和 ready 都高 —— 握手完成。多拍传输的中间拍用 PARTIAL_ACCEPT
+•	ABORTED：被复位打断 —— 事务状态字段都会标成 ABORTED
+6.3  两个事件
+•	begin_event：写：AWVALID（地址先）或 WVALID（数据先）拉高的那个上升沿；读：ARVALID 拉高的上升沿
+•	end_event：写：BVALID 和 BREADY 同时为高的上升沿；读：RVALID、RLAST、RREADY 同时为高
+6.4  约束分成两组，别搞混
+•	valid_ranges：保证 VIP 能正常工作，永远不要关。
+•	reasonable_*：限制仿真范围、强制协议合法性。想注入错误时才关。全关会让仿真变慢甚至吃爆内存。用 reasonable_constraint_mode() 批量开关。
+7  Slave 响应怎么给（最容易写错的地方）
+active slave 的响应不是你想发就发的，它是被动的：master 来了请求，slave 才回。整个链条是：
+master 发请求
+   -> slave 的 port monitor 抓到，打包成 svt_axi_slave_transaction
+   -> 通过 response_request_imp（blocking peek port）
+   -> 送到 slave sequencer 的 response_request_port
+   -> 你的 sequence 里 peek 拿到这个对象，填 rresp[] / bresp / 延迟
+   -> 交回 driver，driver 打波形
+关键代码：
+virtual task body();
+  svt_axi_slave_transaction req_resp;
+
+  sink_responses();                 // 消费掉 driver 回的 response，防止队列溢出
+
+  forever begin
+    p_sequencer.response_request_port.peek(req_resp);   // 注意是 peek，不是 get
+
+    req_resp.randomize() with {
+      bresp == svt_axi_slave_transaction::OKAY;
+      foreach (rresp[i]) rresp[i] == svt_axi_slave_transaction::OKAY;
+    };
+  end
+endtask
+两条硬性要求，违反了直接报 FATAL：
+•	必须把 monitor 给的那个对象句柄原样还回去，不能 new 一个新的
+•	必须在零时间内还回去 —— sequencer 拿到对象之后不能有任何延时
+如果想让 slave 真的存数据、读数据，用 svt_axi_slave_base_sequence 提供的两个方法：put_write_transaction_data_to_mem() 和 get_read_data_from_mem_to_zltransaction()。
+8  覆盖率、协议检查、复位、错误注入
+8.1  默认覆盖率（不用自己写，开了就有）
+•	toggle：每个 bit 有没有翻过 0→1→0。用来确认连线没问题
+•	state：多位信号的取值组合。如 RRESP[1:0] 的 00/01/10/11。地址这种空间太大的会做区间分箱
+•	delay：valid→ready 的握手延迟，五个通道都有
+•	cross：burst 类型 × 长度 × 地址 × ID × size × strobe × lock 的交叉覆盖
+8.2  协议检查
+默认开启，port 配置里 protocol_checks_enable = 1。检查项非常多，典型的有：
+•	信号有效时不能是 X/Z；valid 拉高期间信号必须保持稳定
+•	AWVALID 在 AWREADY 到来之前不能撤销（awvalid_interrupted_check）
+•	AWBURST 不能是保留值 2'b11
+•	传输大小不能超过数据总线宽度
+•	WRAP 突发必须地址对齐、长度合法
+•	突发不能跨越 4KB 边界
+完整清单在 axi_ace_protocol_check_list.txt（441 行），以及 class reference 里的 svt_axi_checker 类。
+8.3  复位行为（reset_type 两个取值）
+•	EXCLUDE_UNSTARTED_XACT：默认。正在进行的地址/数据/响应相全部中止，未开始的保留，复位释放后继续发
+•	RESET_ALL_XACT：连没开始的一起中止，全部清空
+被中止的事务仍然会从 item_observed_port 送出来，状态字段标 ABORTED —— 所以 scoreboard 里要处理这种情况，否则会把复位误判成错误。VIP 是异步采样复位、异步识别复位释放，但真正开始驱动/采样要等复位释放后的第一个时钟沿。
+8.4  错误注入
+两个类：svt_axi_transaction_exception（单个错误，有个可随机的 error_kind）和 svt_axi_transaction_exception_list（一个队列）。推荐在 master callback 的 post_input_port_get 里挂上去，这样能保证错误在事务被驱动之前就注入了。
+9  FAQ 里最值得先知道的几条
+9.1  Response Queue Overflow
+master driver 对每个完成的事务都会回一个 response，默认队列深度只有 8。两种溢出情况：
+•	sequence 里没调 get_response() —— 补上，或者 set_response_queue_error_report_disabled(1) 关掉报错
+•	outstanding 事务太多，同一时刻回来超过 8 个 —— 在 sequence 构造函数里 set_response_queue_depth(30) 加大深度
+9.2  要乱序读返回
+this.slave_cfg[0].reordering_algorithm = svt_axi_port_configuration::RANDOM;
+注意：RREADY 至少要延迟一拍，否则乱序看不出来。
+9.3  AXI3 读数据交织（interleave）
+要发多拍读事务，并且在 slave transaction 上把 enable_interleave 约束成 1；用 interconnect 的话要在 svt_axi_ic_slave_transaction 上加约束，再 factory override 掉。
+9.4  DUT 和 VIP 位宽不一致
+比如 DUT 是 32 位、VIP slave 是 64 位：把 DUT 的 32 位接 VIP 的低 32 位，高 32 位悬空不接。
+9.5  AXI4-Stream 的 TDATA 位宽怎么改
+// svt_axi_user_defines.svi
+`define SVT_AXI_USER_DEFINES_SVI
+`define SVT_AXI_MAX_TDATA_WIDTH 256
+
+// 命令行
++define+SVT_AXI_INCLUDE_USER_DEFINES
+SVT_AXI_MAX_TDATA_WIDTH 是整个系统的上限（默认 128），各端口用 tdata_width 单独设，必须 ≤ 上限。
+9.6  为什么要关掉 auto item recording
+UVM 默认会给每个 transaction 自动触发 begin/end 事件并记录，这在 VIP 高频事务下开销很大。加 +define+UVM_DISABLE_AUTO_ITEM_RECORDING 关掉，需要时自己手动触发。
+9.7  DVM / Barrier 的 ID 不想和普通事务撞
+•	把 dvm_id_overlap / barrier_id_overlap 设成 0，随机化时自动避开
+•	或者保持 1，用 get_ids_used_by_active_master_transactions() 拿到当前占用的 ID 队列，在约束里写 id inside {id_q} 的反面
+9.8  passive slave 的系统级数据完整性检查
+passive slave 会根据总线上看到的写数据和读数据持续更新内部影子存储器，这样跨 RTL-RTL 边界也能做数据比对。如果不想让它用读回数据更新（比如要防止把 DUT 的错误读值记进去），设 memory_update_for_read_xact_enable = 0。
+10  调试时的检查顺序（跑不起来先看这里）
+•	① 配置没进去：虚拟接口设了吗？路径写的是 "uvm_test_top.env.axi_system_env" 吗
+•	② 仿真挂着不动：active slave 挂 response sequence 了吗？挂在 run_phase 上了吗
+•	③ 报协议错：data_width / id_width 和 RTL 对得上吗
+•	④ 卡在某个阶段：看 addr_status / data_status 卡在 INITIAL / ACTIVE / ACCEPT 哪一步
+•	⑤ 延迟对不上：passive 模式下 delay 报的是采样值，active 模式下报的是你设的值，别拿来做延迟检查
+•	⑥ 多端口：时钟模式是不是 common_clock_mode 默认 1，但实际接了两个时钟
+另外：默认会打印 system configuration 的完整配置，这是排错最有用的信息，别关掉。真要关用 +uvm_set_action=uvm_test_top.env.\*,connect_ph,UVM_INFO,UVM_NO_ACTION。
