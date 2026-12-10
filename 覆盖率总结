@@ -1,0 +1,304 @@
+# ASIC IP 验证（IT/ST 层）覆盖率：完整讲解稿 + 追问应答
+
+一份材料，四个部分：5 分钟骨架、10 分钟展开、追问应答库、必背收口。
+
+---
+
+# 第一部分 · 5 分钟版
+
+## 【0:00–0:30】开场：一句话立论
+
+> 我们这次重构功能覆盖率，核心就一句：**把 IT/ST 层的覆盖率从「我设了什么配置」换成「DUT 真的处于过哪些状态组合」。** 围绕这一条，落到四类覆盖上——配置空间、模式组合、场景矩阵、并发与切换。
+
+## 【0:30–1:30】采样原则（最有含金量的一段）
+
+原来所有 covergroup 都写在 `*_dut_cfg.sv` 的配置类里，采的是 `rand` 成员变量 randomize 出来的结果。这意味着覆盖率证明的是「testbench 产生了激励」，不是「DUT 收到了配置」。
+
+举个具体的失效场景：APB 写路径上地址译码错一位，配置类里 `csr_chan_en` 照样 randomize 出 120 位，覆盖率照样 100%，但 DUT 一个通道都没开。**原模型对这种 bug 完全失明。**
+
+现在改两条采样路径：
+
+| 路径 | 采样源 | 价值 |
+|---|---|---|
+| 主路径 | DUT 配置口 `U_DSP_TOP.csr_*` | 同时验证配置传播 |
+| 兜底路径 | RAL `get_mirrored_value()` | 网表仿真 / 信号被优化时降级 |
+
+用 `uvm_subscriber #(uvm_reg_item)` 做采样组件，`write()` 里取实际值再 `sample()`。
+
+和断言的分工要说清楚：环境里有 1372 条连通性断言，保证配置**连对了**；覆盖率保证配置**走过哪些值**。`chan_en` 全 0 的时候连通性断言一样 pass，但那证明不了全开 120 通道的路径是通的。
+
+> **断言管传得对不对，覆盖率管传过什么。**
+
+## 【1:30–4:00】四类覆盖
+
+### 一、配置空间（约 120 个 coverpoint）
+
+原来 `dsp_top_cfg.sv` 里 189 个 coverpoint，其中 120 个是 `csr_chan_en[0..119]` 逐 bit 展开；`srx_top_cfg.sv` 172 个里 72 个是 `csr_hshift_offset[0][0..71]` 逐 bit。这 192 个只要随机跑几轮，每个 bit 翻过一次就 100%，一个真实场景都没证明。
+
+改成四维聚合：
+
+```systemverilog
+cp_cnt : coverpoint $countones(act_chan_en) {
+  bins none = {0};  bins single = {1};
+  bins few  = {[2:8]};  bins half = {[9:60]};
+  bins most = {[61:119]};  bins all = {120};
+}
+cp_pos     : coverpoint chan_first_last_pattern;  // 首/尾/首尾/中部
+cp_pattern : coverpoint chan_pattern_type;         // 连续/隔位/散开
+cx_cnt_mode: cross cp_cnt, cp_dsp_mode;
+```
+
+从 120 个降成 3 个 coverpoint + 1 个 cross，但刷满的难度**上升**了——必须真的构造「只开 1 通道」「只开首尾」「隔位开」这些场景。
+
+### 二、模式组合（0 → 9 个 cross）
+
+SRX 的模式字段时钟、ROI、SPAD、反射、直方图、环境光、相位对齐，原来是 7 个孤立的 coverpoint，永远只能说「每个模式都进过」。组合 bug 全在交叉上。
+
+```systemverilog
+cx_core : cross cp_clock, cp_roi, cp_spad;
+cx_data : cross cp_reflight, cp_hist_lmode;
+cx_clk  : cross cp_clock, cp_phase_aligned {
+  ignore_bins illegal = binsof(cp_clock) intersect {CLK_MODE_SYNC} &&
+                        binsof(cp_phase_aligned) intersect {0};
+}
+```
+
+挑 cross 的依据是 **RTL 里真的进了同一逻辑锥 / 设计文档写了依赖 / 历史 bug 出过**，不是凑排列组合。
+
+### 三、场景矩阵（8 × 4 = 32 格）
+
+原来 sequence 里有 6 个场景 covergroup（blksanity / plssanity / softreset / pipeline / abnormal_cfg / timing_error），配置类里有一套配置 covergroup，**两套各活各的**，从来没打通。
+
+现在用一个 `scenario_e` 枚举做桥，sequence 开始执行时声明「我是谁」，采样组件读这个值和自己采到的配置做 cross：
+
+```systemverilog
+cp_scn  : coverpoint cur_scenario;   // 8 个场景
+cp_chan : coverpoint $countones(act_chan_en) { bins single={1}; bins few={[2:8]};
+                                               bins many={[9:119]}; bins all={120}; }
+cx_scn_chan : cross cp_scn, cp_chan;
+```
+
+32 格里每一格反向映射到 `su2610_chip_top_features_100.xml` 的 feature 条目——vPlan 里没有映射不到 bin 的条目，bin 也没有映射不到 vPlan 的。
+
+### 四、并发与切换
+
+这两块原来是**彻底空白**，而且是 IT/ST 层独有的职责。
+
+并发用 `@(posedge clk)` 持续采样，把 DSP / SRX / TX / HIST 四个 active 信号拼成 4 bit 向量：
+
+```systemverilog
+cp_active_set : coverpoint {dsp_active, srx_active, tx_active, hist_active} {
+  bins idle={4'b0000}; bins dsp_only={4'b1000}; bins dsp_srx={4'b1100};
+  bins three_way={4'b1110,4'b1101,4'b1011,4'b0111}; bins all_active={4'b1111};
+}
+cx_rst : cross in_softreset, cp_active_set {
+  bins rst_while_busy = binsof(in_softreset) intersect {1} &&
+                        binsof(cp_active_set.dsp_srx);
+}
+```
+
+`rst_while_busy` 是**故意设计出来捞 bug 的 bin**，不是自然产物。
+
+模式切换补 transition：
+
+```systemverilog
+cp_roi_trans : coverpoint act_csr_roi_mode {
+  bins stay[] = (0=>0),(1=>1),(2=>2);
+  bins up[]   = (0=>1),(1=>2),(0=>2);
+  bins down[] = (2=>1),(1=>0),(2=>0);
+}
+```
+
+## 【4:00–5:00】收尾
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| covergroup | 33 | 28 |
+| coverpoint | 541 | ~215 |
+| cross | 0 | 9 |
+| 逐 bit 展开 | 192 个 | 0 |
+| 空壳 covergroup | 3 个 | 0 |
+
+> 五个数字里只有一个方向是反的——coverpoint 掉了六成。**这是好事**：我砍的是分母里的水分，不是分子里的证据。
+
+---
+
+# 第二部分 · 10 分钟版（前 5 分钟同上，加五块）
+
+## 补充一：为什么敢砍一半
+
+层级分工是前提，不是借口：
+
+| 层级 | 核心问题 | 该收的覆盖率 |
+|---|---|---|
+| Block/UT | 模块功能对不对 | CSR 字段取值、协议合规、边界值、模块内 FSM |
+| **IT** | **模块拼起来对不对** | **配置传播、模块间接口、数据流完整性、并发组合** |
+| ST | 芯片能不能干活 | 端到端用例、模式切换、异常恢复、性能时序 |
+
+硬证据：`it/asic/cfg/bt_env.f` 里已经引入了 block 层的 `tdc_rm_fcov.sv`、`hist_rm_fcov.sv`、`wd_rm_fcov.sv`、`cal_rm_fcov.sv`。IT 层再写一遍纯 CSR coverpoint，是**重复劳动，而且是更弱的一遍**——block 层能看模块内部状态，IT 层只能看配置值。
+
+筛选规则两条：
+1. block 层 fcov 里有同名 coverpoint 的 → 删 IT 层的
+2. 字段在 IT 层有**跨模块语义**的（如 `csr_clock_mode` 影响 SRX 和 DSP 之间的相位关系）→ 不仅留，还要拉进 cross
+
+> **不是不收，是不在这一层收。**
+
+## 补充二：bin 划分方法论四条规则
+
+1. **数值字段**用「边界 + 区间 + 业务特征点」。`column_num` 的 1200 / 2400 是真实业务规格，必须单独立 bin，不能塞进 `[960:4800]` 这种大区间里。
+2. **位向量不逐 bit**，用聚合语义：容量（`$countones`）、边界位置（首/尾/首尾）、形态（连续/隔位/散开）。
+3. **模式字段必须带 transition bin**，模式切换是时序相关 bug 的高危区。
+4. **非法组合用 `ignore_bins` 写在 covergroup 里**，不靠 elfile 事后排。
+
+第 4 条要强调：全环境目前只有 `chip_sm_dut_cfg.sv` 一个文件用了 `ignore_bins`。elfile 将近 500KB（`connect.el` 78KB + `dig_top_20250319.el` 249KB + `connect_0411.el` 166KB），排除逻辑全堆在那里，**没人审计，没人知道每一条为什么存在**。
+
+## 补充三：场景矩阵如何映射 vPlan + 形式化兜底
+
+vPlan 是人写的，有盲区。所以有第二道防线：**VC Formal 的 COV appmode** 做不可达性分析。形式化不看 vPlan，直接从 RTL 结构算哪些状态组合**结构上到不了**。
+
+判断流程：
+
+- cross bin 一直刷不上 + 形式化说不可达 → 写 `ignore_bins`，注释贴形式化结论
+- cross bin 一直刷不上 + 形式化说可达 → **真缺口，补 sequence**
+- 业务明确不支持（如同步时钟下相位对齐位为 0）→ 写 `illegal_bins`，一旦出现就报错
+
+原来这个分析只在局部用过，现在推到 `dsp_top` 和 `srx_top` 的模式矩阵上。
+
+> **vPlan 管「该测什么」，形式化管「还能测到什么」，两边交叉验证。**
+
+## 补充四：并发与切换的设计细节
+
+**为什么必须 `@(posedge clk)` 持续采样**：并发状态是「某段时间同时成立」，不是「某个事件发生」。事件采样会漏掉持续成立但没触发事件的窗口。
+
+**性能顾虑怎么解**：
+- 并发 covergroup 只有一个，采 4 bit 向量 + 2 个状态位，bin 数二十个量级
+- 挂在独立 component 下，通过 `cov_cfg` 可单独关掉——跑性能回归关，跑功能回归开
+- 不在每个 agent 下挂一份
+
+**带流量切换 vs 空闲切换必须区分**：空闲切换大概率过，带流量切换才是真实风险场景。transition bin 要配合 `dsp_active` 做 cross。
+
+**`rst_while_busy` 必须配 checker**：覆盖率只证明场景发生过，不判断对错。这类并发场景要往 `top/th/sm_stat_checker.sv` 补 assertion（那里现在有 42 条断言、14 条 `cover property`）。
+
+## 补充五：如何证明覆盖率可信
+
+四条，缺一条整套方案就打折：
+
+1. **采样点可审计**——每条 covergroup 的采样源写清楚是 RAL mirror 还是 DUT 配置口，review 时逐个看
+2. **elfile 按两条规则重新审计**——能写进 covergroup 的一律挪进去；剩下的每一条必须有形式化结论或 RTL 行号做依据，没依据的删掉重评
+3. **覆盖率数字下降是预期**——提前打招呼，报告里旧口径保留一版过渡，两栏并列，说明是量具换了不是能力退化
+4. **`regress*.pl` 检查 `fcov=on`** ——原来出现过某些回归 flow 根本没打开覆盖率收集，merge 出来的数字是残缺的。**漏传开关是无声的**，比 elfile 污染更危险
+
+---
+
+# 第三部分 · 追问应答库
+
+## A 组 · 质疑「砍一半」
+
+### A1「砍到 215 是为了让数字好看？」
+
+> 正好相反，砍完覆盖率是**往下掉**的。原来 192 个逐 bit coverpoint 随机跑几轮就 100%，但一个真实场景都没证明。换成聚合维度后总共 4 个 coverpoint，要刷满必须真的构造出「只开 1 通道」「只开首尾」「隔位开」。
+>
+> **我砍的是分母里的水分，不是分子里的证据。**
+
+### A2「少了的 CSR 覆盖率谁保证？」
+
+> `bt_env.f` 已引入 block 层 `tdc/hist/wd/cal_rm_fcov.sv`。我删的是 IT 层重复的那一份，block 层一个没动，merge 时照样合进来。**不是不收，是不在这一层收。**
+
+### A3「怎么确认不是误删？」
+
+> 两条规则：block 层有同名 coverpoint 就删 IT 层的；字段有跨模块语义就留且拉进 cross。**判断标准是有没有跨模块语义，不是有没有人收过。**
+
+## B 组 · 质疑完整性
+
+### B1「怎么证明新模型没漏？」
+
+> 场景矩阵每一格反向映射 to `su2610_chip_top_features_100.xml`。做完之后 vPlan 里没有映射不到 bin 的条目，covergroup 里也没有映射不到 vPlan 的 bin。**完整性不靠拍脑袋，靠 vPlan 双向闭环。**
+
+### B2「vPlan 是你写的，自己证自己不算数吧？」（尖锐）
+
+> 对，vPlan 有盲区。所以有第二道：VC Formal COV appmode，直接从 RTL 结构算不可达性，不看 vPlan。刷不上但形式化说可达的，就是真漏场景。**vPlan 管该测什么，形式化管还能测到什么。**
+
+### B3「刷不上的 bin 怎么处理？」
+
+> 三类：形式化证不可达 → `ignore_bins` + 贴结论；可达但 sequence 构造不出来 → 补 sequence（真缺口）；业务不支持 → `illegal_bins`，出现即报错。**三类都写在 covergroup 里，不写在 elfile 里。排除要带理由、带位置、可审计。**
+
+## C 组 · 质疑实现
+
+### C1「为什么不直接采配置类？更简单」
+
+> 采配置类采的是「我打算配什么」，采 RAL mirror / DUT 口采的是「DUT 真的收到什么」。地址译码错一位，配置类照样 120 位，覆盖率照样 100%，DUT 一个通道没开——原模型完全失明。**证据必须取自被告，不能取自原告。**
+
+### C2「连通性断言不是已经保证配置传过去了吗？冗余吧」
+
+> 不冗余。1372 条连通性断言保证「连对了」——A 点值等于 B 点值；覆盖率保证「这条路上走过哪些值」。断言在 `chan_en` 全 0 时一样 pass，但证明不了全开 120 通道的路径是通的。**断言管传得对不对，覆盖率管传过什么。**
+
+### C3「`@(posedge clk)` 采样吃得消吗？」
+
+> 只有一个并发 covergroup，4 bit 向量 + 2 状态位，bin 二十个量级。做两件事：不在每个 agent 下挂一份；挂独立 component 可通过 `cov_cfg` 单独关。**持续采只给并发用，其他全是事件采样。**
+
+### C4「场景和配置怎么打通？跨文件怎么拿数据？」
+
+> 用 `scenario_e` 枚举做桥。sequence 只负责声明「我是谁」，写进 config_db 或共享 cov 组件；采样组件读它和自己的配置做 cross。原来的病就是两套各收各的。**场景标签下沉到采样点，而不是让采样点上浮到 sequence。**
+
+### C5「层次化引用 `U_DSP_TOP.csr_*`，网表仿真怎么办？」（杀手级）
+
+> 对，网表里信号名会被优化。所以设计两条路：RTL 走 DUT 配置口（顺带验传播），网表或信号被优化时降级走 RAL mirror，covergroup 定义完全一样，只切 `write()` 赋值源，用编译宏控。**代价要写在文档里：降级之后丢掉「传播验证」这一层，只剩「DUT 侧状态」。**
+
+## D 组 · 收敛与签核
+
+### D1「什么时候能收敛到 100%？」
+
+> 分三波：配置空间那 120 个现有 testlist 跑完大部分就上去，剩下补定向；9 个 cross 会暴露真实缺口；并发和 transition 从零开始要新写 sequence。**第二波暴露多少缺口决定整体周期，现在不知道，第一轮回归跑完才有资格谈收敛曲线。**
+
+### D2「数字掉了怎么跟老板交代？」
+
+> 要**提前**打招呼。说法是：原数字是「配置随机化完成度」，新数字是「DUT 状态覆盖度」，两个口径不可比。报告里旧口径保留一版过渡、两栏并列。掉下去的那部分，本来就是从来没证明过任何东西的部分。**换了尺子，刻度当然不一样。**
+
+### D3「elfile 500KB 还需要这么多排除吗？」
+
+> 应该显著变少。原来大是因为逐 bit 展开产生大量不可达 bit 组合 + 没有 `ignore_bins` 全堆事后。砍掉逐 bit、业务非法组合写进 `ignore_bins` 后，elfile 只该剩「结构不可达」。按两条规则重审：能挪进 covergroup 的挪进去，剩下的必须有形式化结论或 RTL 行号。**elfile 是形式化结论的落地，不是覆盖率的垃圾桶。**
+
+### D4「怎么防止有人偷偷往 elfile 加排除刷指标？」
+
+> 三条机械手段：elfile 进 code review，和 RTL 改动同级；每条排除必须带依据注释；`regress*.pl` 检查 `fcov=on` 有没有漏传。第三条最重要，因为**漏传开关是无声的**。**排除要留痕，开关要体检。**
+
+## E 组 · 层级分工
+
+### E1「IT 和 ST 覆盖率怎么分？会不会又重复？」
+
+> 分界线是**有没有软件参与**。IT 收硬件配置组合和模块间交互，激励来自 sequence 直接写寄存器；ST 收端到端用例，激励来自固件或接近真实的启动流程。八个场景里 blksanity/plssanity/pipeline 是 IT 的；开机流程、异常恢复、模式热切换留 ST。重叠的模式切换，IT 验「切换本身对不对」，ST 验「切换时机对不对」。**IT 问能不能切，ST 问该不该这时候切。**
+
+### E2「block 和 IT 的 vdb 怎么 merge？会不会互相稀释？」
+
+> merge 按名字和层级路径合，不会互相覆盖。真正要小心**同名不同义**——IT 层如果也叫 `chan_en_cg` 但 bin 定义不同，merge 结果就不可信。所以 IT 层 covergroup 统一加前缀。**命名空间先分清楚，merge 才有意义。**
+
+## F 组 · 杀手级
+
+### F1「cross 只挑 9 个，漏了真正会出 bug 的组合怎么办？」
+
+> 挑选依据三个来源：RTL 里哪些 csr 进了同一 always 块或同一逻辑锥；设计文档明确写了依赖；历史 bug 库出过。第三条最有价值——以前出过「ROI 配 SPAD」的 bug，这个 cross 就必须有。真漏了且真会出 bug，形式化会发现它可达，但不在列表里——这个缺口靠 vPlan review 兜。**挑 cross 的依据是 RTL 耦合和历史 bug，不是排列组合。**
+
+### F2「`rst_while_busy` 刷上了但没报错，说明什么？」
+
+> 两种可能：DUT 真处理对了，或者**我没有对应 checker**。覆盖率只证明场景发生过，不判断对错。这类 bin 必须配检查——复位释放后的状态要有 scoreboard 比对或断言约束，往 `sm_stat_checker.sv` 那边补。**覆盖率刷上了不等于验过了，必须有 checker 配对。**
+
+### F3「全满了还漏 bug，怎么解释？」（压轴）
+
+> 说明 bug 在覆盖率模型的**盲区维度**上。模型永远是对设计空间的有损投影，四类覆盖只是四个投影面。正确动作不是加个 bin 补上，而是问「这个 bug 属于哪个维度，这个维度为什么没被建模」。如果漏的是时序相关，说明模型只有状态组合没有时序顺序，要补 transition 或 sequence property。**漏 bug 之后要补的是维度，不是 bin。**
+
+---
+
+# 第四部分 · 口述时的四条底层姿态
+
+1. **被质疑数字，先承认再反转**——「对，数字是掉了」开头，比辩解可信。
+2. **被质疑完整性，立刻往 vPlan 和形式化上靠**——不说「我检查过了」。
+3. **不确定的直说「跑完第一轮回归才知道」**——比硬编一个数安全。
+4. **所有回答最后落回主线**——「把覆盖率从『我设了什么配置』换成『DUT 真的处于过哪些状态组合』」。追问绕再远，收回来都用这句。
+
+## 必背五个数字
+
+**33→28 covergroup｜541→215 coverpoint｜cross 0→9｜砍掉 120+72 个逐 bit｜填实 3 个空壳 `in_pkt_cg`**
+
+## 通用收尾句
+
+> 重构的本质，是把 IT 层的覆盖率从「我设了什么配置」换成「DUT 真的处于过哪些状态组合」。
