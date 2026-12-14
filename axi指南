@@ -1,0 +1,209 @@
+AXI 协议系统学习与五年 DV 面试指南
+第一篇：从零学 AXI4 memory-mapped 协议；第二篇：把协议转成可检查的验证环境；第三篇：五年经验 DV 面试题、项目叙事与复盘。
+边界声明：以 AXI4 memory-mapped 为主体，AXI4-Lite、AXI3、AXI-Stream 只对比差别。实际 IP 支持的字段、深度和错误处理以项目规格为准；示例调试案例不是个人经历。
+ 
+第一篇  先把 AXI 协议学明白
+1  为什么是五通道
+AXI 是地址映射读写接口。写操作拆为 AW（写地址）、W（写数据）、B（写响应）；读操作拆为 AR（读地址）、R（读数据）。地址和数据解耦能让请求流水化，五条通道各自有 VALID/READY 背压；一次事务可以跨多个 beat，多个事务也可并行在途。协议规定接口行为，不规定某个从机必须支持几个未完成事务，也不自动保证 CPU 缓存一致性。
+通道	谁提供 VALID	核心负载	完成判据
+AW	manager	AWID/ADDR/LEN/SIZE/BURST/LOCK/CACHE/PROT/QOS/REGION	AWVALID&&AWREADY：只接受写请求
+W	manager	WDATA/WSTRB/WLAST；AXI4 无 WID	每拍 WVALID&&WREADY；最后一拍也须握手
+B	subordinate	BID/BRESP	BVALID&&BREADY：写事务完成
+AR	manager	ARID/ADDR/LEN/SIZE/BURST 等	ARVALID&&ARREADY：只接受读请求
+R	subordinate	RID/RDATA/RRESP/RLAST	每拍 RVALID&&RREADY；末拍握手后读事务完成
+
+读写地址通道中的 Ax 表示 AW 或 AR。master/slave 是传统称呼，manager/subordinate 是新版术语。VIP agent 角色要看 DUT 站在哪边，不按“测试平台一定是 master”判断。
+2  握手：先会看每个上升沿
+通道一次传输只在上升沿 VALID 与 READY 同时为 1 时成立。VALID 是发送方说“当前负载有效”，READY 是接收方说“此刻接收”。VALID=1 且 READY=0 的任何周期叫 stall；发送方在握手前须保持 VALID 和本 beat 所有 payload 稳定，复位除外。
+上升沿       c0  c1  c2  c3  c4
+VALID          0   1   1   1   1
+READY          0   0   0   1   1
+payload        -   A   A   A   B
+握手           -   -   -   A   B  (c3和c4各传1拍)
+•	发送方不得等待 READY 才拉 VALID；接收方允许等待 VALID 再拉 READY；READY 也可提前为 1。
+•	VALID 持续高并不意味着只发一拍：只要每拍 READY 都为 1，就是背靠背发送不同 beat。
+•	握手之后才更新发送队列；不能以 VALID 的高电平周期数当作 beat 数。对 VALID/READY 的组合路径限制要按具体 AXI 版本及接口边界设计，避免反馈环。
+问：RVALID=1、RREADY=0 连续十拍，R beat 已完成几个？
+答：0。RID/RDATA/RRESP/RLAST 仍须稳定；仅在后来第一次 RVALID&&RREADY 的上升沿完成该拍。
+问：READY 永远为 0 算违例吗？
+答：协议握手安全性本身不能推出必然终止；要依据系统对响应时间、公平性、下游终会 READY 的假设判死锁。
+3  写和读：跨通道因果关系
+3.1  两拍写的时间线
+AWLEN=1, AWID=3
+t0: AW握手 -> 写地址请求被接受
+t1: W(beat0, WLAST=0)握手
+t2: WVALID=1, WREADY=0 -> 第二拍阻塞，WDATA/WSTRB/WLAST保持
+t3: W(beat1, WLAST=1)握手
+t5: B(BID=3, BRESP=OKAY)握手 -> 写事务结束
+AW 和 W 可以不同拍，也允许 W 比 AW 先到；被动 monitor 应分别缓存两个通道的握手再配对。AXI4 无 WID，接口上的 W 数据必须与写地址请求顺序对应，不可交织不同写事务的 W 拍。BVALID 只有在相应 AW 和最后 W 拍都已握手后才能产生，不能等 BREADY 才提出 BVALID。BVALID 拉高后遇到 BREADY=0，BID/BRESP 必须稳定。
+3.2  三拍读的时间线
+ARLEN=2, ARID=5
+t0: AR握手 -> 加入未完成队列
+t2: R(RID=5, beat0, RLAST=0)握手
+t4: RVALID=1, RREADY=0 -> 数据保持，不计拍
+t5: R(RID=5, beat1, RLAST=0)握手
+t6: R(RID=5, beat2, RLAST=1)握手 -> 读事务结束
+读事务每个 beat 自带 RRESP；只有最后一拍 RLAST 的握手完成读事务。AXI 读/写通道可同时进行；除设计另有限制，不应把读和写先后固定。错误 RRESP 并不使 monitor 可以忽略 RLAST 或 beat 数。
+4  字段字典：知道含义还要知道检查什么
+字段	含义	典型检查
+AxID / BID / RID	关联请求与响应	匹配已接受请求、同 ID 顺序、多源重映射
+AxADDR	字节地址	对齐、页边界、路由目的端
+AxLEN	实际 beat 数减一	0是1拍；LAST 的握手位置
+AxSIZE	每拍字节数 log2	B=2**AxSIZE 不超过接口字节宽度
+AxBURST	FIXED/INCR/WRAP	每拍地址、WRAP 窗口
+WLAST/RLAST	该事务末拍标记	末拍必须且仅在对应序号置位
+WSTRB	每个总线 byte lane 写使能	只影响被选字节，不能改变 burst 地址规则
+AxCACHE / AxPROT	缓存/缓冲/安全/权限属性	合法取值、透传或转换按系统规格
+AxQOS / AxREGION / AxUSER	服务级别/区域/用户信息	实现可选；是否影响仲裁/路由查设计规格
+
+不要把 128bit DATA_WIDTH、AxSIZE=2 和 WSTRB=0xFFFF 混为一谈：总线有 16 条 byte lane，但一次传输声明 4B，写 strobe 只能选该拍有效 lane。
+5  Burst 地址计算：面试常用手算
+N = AxLEN + 1                     # 传输 beat 数
+B = 1 << AxSIZE                    # 每 beat 字节数
+D = DATA_WIDTH / 8                 # 总线字节宽度
+aligned = floor(A / B) * B          # AxADDR=A 对齐到 B 字节
+INCR第0拍起始=A；第 i>=1 拍起始=aligned+i*B
+WRAP窗口 W=N*B，base=floor(A/W)*W，addr_i=base+(A-base+i*B)%W
+模式	作用	AXI4 约束与例子
+FIXED	每拍访问同一地址，例如 FIFO	长度通常最多16拍；byte lane 依据每拍传输地址
+INCR	逐 beat 递增；允许非对齐首拍	1～256拍；不越 4KB
+WRAP	窗口内循环，用于 cache line	只允许2/4/8/16拍，起点按 B 对齐；最多16拍
+
+非对齐示例：A=0x003、B=4、N=3，三拍起始分别 0x003、0x004、0x008。首拍只从 0x003 占到对齐边界之前；最后一拍最高覆盖到 0x00B。计算跨 4KB 时用该 burst 地址覆盖上界，不可因为 WSTRB 为 0 就认为它没跨页。
+INCR 页边界快速判定：last=aligned+N*B−1。比较 A>>12 与 last>>12。A=0xFF0、B=4、N=4 时 last=0xFFF 合法；N=5 时 last=0x1003 越页。A=0xFFF、B=4、N=1 的单拍窗口到 0xFFF 合法，但第二拍会跨页。检查 FIXED/WRAP 则按各 beat 对应地址窗口判断。
+WRAP 示例：A=0x3C、B=4、N=4，W=16、base=0x30，地址依次 0x3C、0x30、0x34、0x38。起点按 4B 对齐，但不必等于窗口 base。
+问：A=0x24、AxSIZE=2、AxLEN=3、WRAP，各拍地址？
+答：B=4、N=4、窗口16B、base=0x20。依次 0x24、0x28、0x2C、0x20。
+6  Byte lane、非对齐、WSTRB 与小端/大端
+传输的字节地址与数据总线的 lane 位置不是同一件事。128bit 数据总线每拍 16 个 lane；AxSIZE=2 的窄传输每 beat 4B：起始 0x8 对应 lane 8～11；下一拍 0xC 对应 12～15；0x10 对应 0～3。WSTRB 的第 k 位使能总线的第 k 条 byte lane；一个 beat 未选中的 byte 不能被改变。非对齐首拍 0x9、B=4 可访问的起始 lane 从 9 开始，下一拍从对齐后的地址 0xC 继续。
+总线 byte lane 位置、WDATA 字节排列、软件大小端解释需区分：byte-invariant endian 涉及多字节值的解释，不能用“数据反转”一笔带过。验证优先比较物理 byte 地址到数据 byte 的映射，再在系统层验证软件视角 endian。窄传输的 RDATA 非有效 lane 不应按确定值比较。
+问：WSTRB=0 是不是等价于没发 W？
+答：不是。WVALID&&WREADY 仍是一个 beat，WLAST 与写响应时序仍受协议约束，只是该 beat 没有选中要修改的 byte；目的端支持限制与错误行为看规格。
+7  ID、outstanding、读交织、响应顺序
+Outstanding：AR 已握手而末 R 未握手的读、AW 已握手而 B 未握手的写。ID 是排序/匹配标签，不等于请求唯一序号；同 ID 可以有多笔待完成，但必须满足适用的同 ID 同方向顺序约束。不同 ID 的读事务可重排，并可在实现允许时按 RID 在 beat 间交织。AXI4 W 没有 WID，不允许不同写事务 W beat 交织；AW/W 配对依赖接口顺序。B 带 BID，不同 ID 的写响应可按合法规则重排。
+互联要考虑多 manager 用相同原始 ID 的情况：进入同一个 subordinate 时可扩展源端口位或保持映射表，返回时还原 ID 并返回正确源。读写跨不同目的端的全局排序需要结合互联的具体排序保证；同 ID 的读与写也不能未经论证就认定相互保序。最大 outstanding 由队列容量/实现决定，不是 ID 位宽的简单函数。
+问：同一个 ID 连发两笔读，后一个能先给 RLAST 吗？
+答：对同一排序域内的同 ID 同方向事务，不能先完成后者；scoreboard 为该 ID 建 FIFO。不同目标经过互联的情况应按该互联承诺的排序范围再判。
+问：读数据不同 ID 可以 beat 交织，写数据可以吗？
+答：AXI4 R 含 RID，可在不同 ID 间交织；W 没有 WID，不支持跨写事务交织。AXI3 与 AXI4 在此不同。
+8  响应、独占访问、错误与复位
+BRESP/RRESP	含义与注意点
+OKAY=00	普通访问正常完成；也是独占写未成功时可能的响应，需结合独占语义。
+EXOKAY=01	独占访问被接受并成功；读独占通常以 EXOKAY 表明支持监视。
+SLVERR=10	subordinate 报错；系统如何生成需看目标实现。
+DECERR=11	常见由 interconnect/default slave 对未命中地址生成。
+
+Exclusive read 会建立监视状态，exclusive write 只有监视仍有效时才成功更新目标；其他访问对该位置的干扰可能令写失败。检查地址/大小/ID、监视失效、写成功时 EXOKAY 与数据更新、写失败时不更新。AXI4 的 AxLOCK 表示 exclusive 访问，不等于 AXI3 的总线锁；具体 monitor 粒度和允许序列读项目/规范。
+错误写仍须完成约定的写数据通道交互并给一次 B；读仍需按读响应要求返回相应 R beat 与 RLAST，不能在首次 SLVERR 后无声丢弃余下 beat。复位期间在途事务如何丢弃、内存是否保留是 DUT/系统规格问题；scoreboard 须同步 flush pending，避免旧响应误配新请求。
+9  版本边界：AXI4、AXI3、AXI4-Lite、AXI-Stream
+对比	AXI3	AXI4	AXI4-Lite
+burst 长度	最多16拍	INCR 可至256；FIXED/WRAP 最多16	不支持 burst；单拍访问
+写数据 ID	WID，允许写数据交织	无 WID，无写数据交织	无 ID
+AW/W 解耦	有	有	有
+响应关联	有 ID	有 ID	无 ID，按接口顺序约束
+典型场景	旧版 SoC 接口	高带宽存储映射	CSR/低带宽控制
+
+AXI4-Lite 不带 AxLEN/AxSIZE/WLAST/RLAST；“单拍访问”不等于具体实现绝无多个在途请求，仍须明确无 ID 如何关联和设计实际支持深度。AXI-Stream 用 TVALID/TREADY/TDATA/TKEEP/TLAST 等表示流，并无 AW/AR/B 五通道结构。ACE/CHI 引入一致性语义；不要把其规则当作普通 AXI4 规则。
+10  协议自测：先解题再看解析
+问：0xFFC、AxSIZE=2、AxLEN=1、INCR 是否合法？
+答：B=4、N=2、aligned=0xFFC、last=0x1003，跨 4KB，不合法。AxLEN=0 时到 0xFFF 合法。
+问：128bit 总线、AxSIZE=2、从0x8读3拍，lane 位置？
+答：B=4、起始0x8/0xC/0x10；lane分别8～11、12～15、0～3。
+问：AW 先到、W 后到与 W 先到、AW 后到哪个是违规？
+答：都不违规；能否立即 READY 由接收端缓冲能力决定，但发送端不能等对方 READY 再拉 VALID。
+问：RVALID=1、RLAST=1、RREADY=0，读事务完成了吗？
+答：没完成。必须等这拍 RVALID&&RREADY。末拍受阻时 RID/RDATA/RRESP/RLAST 保持稳定。
+问：两笔读不同 ID 同址，R2 先返回就算错吗？
+答：不一定；不同 ID 允许合法重排。数据正确性还须结合存储可见性以及同期写入。
+ 
+第二篇  从协议到可审计的验证环境
+11  先定义 DUT、边界和支持矩阵
+明确 DUT 是 manager、subordinate、bridge 还是 interconnect；接口数量、方向、位宽、ID 宽度、支持的 burst/SIZE/非对齐、最大在途数、响应延迟、reset 与错误行为。协议允许但 DUT 不支持的场景，要在 vPlan 中列出规格依据；对非法输入期望先看 DUT 合约，不能随意把主动激励的违规计为被测端缺陷。
+被测角色	激励侧	检查重点
+manager DUT	slave VIP 回 READY/B/R	请求合法性、地址/数据/strobe/性能
+subordinate DUT	master VIP 发送 AW/W/AR	读写功能、背压、响应和 memory 行为
+interconnect/bridge	多上游与多下游 VIP	地址路由、ID 翻译、仲裁、保序及端到端完整性
+
+12  UVM 组件与 monitor 归并
+virtual sequence -> master/slave agent driver -> DUT ports
+                                      passive monitor (五通道握手)
+                                         +-> protocol checker / SVA
+                                         +-> scoreboard + byte reference memory
+                                         +-> coverage subscriber
+driver 可独立调度 AW/W/AR 与 BREADY/RREADY；active slave responder 应支持不同延迟、背压和错误。monitor 对每条通道只在 VALID&&READY 的边沿取样，同时记录周期、端口、ID；不能用 sequence.randomize 的“发送意图”替代实际观测。W 可先于 AW，所以必须缓存已握手 W 流，再按合法写请求顺序关联。
+monitor 伪代码：
+if (AWVALID && AWREADY) aw_fifo.push(AW_fields);
+if (WVALID && WREADY)   w_fifo.push(WDATA, WSTRB, WLAST);
+while (aw_fifo.first has enough w beats) pair in AW acceptance order;
+if (BVALID && BREADY)  match completed write by BID and path;
+if (ARVALID && ARREADY) read_pending[port][ARID].push(AR_fields);
+if (RVALID && RREADY)  compare next beat of read_pending[port][RID].front;
+if (RVALID && RREADY && RLAST) pop that read.
+伪代码体现关联原则，不是可直接粘贴的完整 UVM 代码；真实 monitor 要处理并发记录的时序、不同 slave 路径、队列容量与 reset 清理。
+13  Scoreboard：数据、排序和可见性
+•	字节级 golden memory：按每拍 byte 地址与 WSTRB 更新被选 byte，未选保持；R 只比有效 byte lane 与约定可比较的数据。
+•	每个目的端/ID 建读 pending 队列，RID 找到队首；同 ID 顺序，允许不同 ID 交错。写 B 用 BID + 路由信息与已完成 W 的 AW 匹配。
+•	写和读并发同址时不可随便把刚握手的 W 当作立即对所有发起方可见：内存更新/事务提交点以及跨 master 读写次序依据系统规格；必要时建允许结果集合，或限制激励避免未定义竞争。
+•	超时诊断要 dump 每笔 AW/AR 的端口、ID、地址、已接收 beat、最后活动周期与下游 READY 状态；reset 后清 pending，golden memory 是否保留按规格。
+问：为什么不能把 R 直接与全局发出请求队列的队首比较？
+答：不同 ID 可重排，RID 需要匹配到对应 ID/路径；同 ID 内仍要检查顺序。全局 FIFO 会把合法乱序误判为数据错。
+14  协议断言、功能覆盖、回归签核
+示意：等待握手时 AW 信号稳定（reset 极性按实际环境调整）
+property aw_stable_on_stall;
+  @(posedge aclk) disable iff (!aresetn)
+    awvalid && !awready |=> awvalid &&
+      $stable({awid,awaddr,awlen,awsize,awburst});
+endproperty
+assert property (aw_stable_on_stall);
+类似检查 WSTRB/WLAST、BID/BRESP、RID/RLAST/RDATA/RRESP。跨通道 checker 检查末拍计数、B 的前置依赖、无幽灵 ID 响应、同 ID 顺序、互联路径返回；活性断言要声明公平性/时限前提。
+风险	激励	监控/断言	覆盖
+AW/W 解耦	W 先/同时/后；分开背压	B 不早、W 归属正确	三种先后+stall 分档
+burst 计算	窄/非对齐/页尾/WRAP	地址/lane/LAST 正确	模式×大小×边界
+多 outstanding	不同 ID 返回重排/交织	RID/BID 匹配、同 ID 保序	最大深度、reorder、interleave
+互联	多主同 ID+同目标竞争	ID 映射、返回端口	源×目的×仲裁
+异常	reset 中断/解码错	pending 清理/错误响应	reset 水位×错误类型
+
+功能覆盖只在真实握手/事务完成时采，此外单独记录激励意图覆盖作为产生器诊断；二者不能混淆。不要把“bin 被命中”当成“功能已经判对”：每个重点 bin 对应一个 checker。签核核对 vPlan、回归有效性、覆盖未达成 bin 的证据及 waive/排除审批。
+15  性能：给公式、给边界、给诊断
+写数据通道原始吞吐率 = 测量窗口内 WVALID&&WREADY 传输字节数 / 周期数；有效写吞吐率只统计 WSTRB=1 的字节。读吞吐率按 RVALID&&RREADY 的有效数据 byte 统计。必须说清统计窗口是否包含地址、响应、启动/冲刷；写响应延迟从 AW 接受到 B 握手，读首包/全包延迟从 AR 接受到首 R/末 R 握手。报告均值和尾延迟时说明相同负载和背压分布。
+理论峰值：D 字节数据总线每周期一个完整握手 beat，D byte/cycle。实测受 SIZE、空 strobe、突发间隙、目标响应、仲裁、FIFO 与 READY 占空比影响。面试遇到吞吐下降，先对照空载单主/多主争用/强背压三档，检查瓶颈不靠猜。
+16  Debug 证据链模板
+先看第一条违例，不要从末尾 timeout 倒猜。记录 seed、端口/ID/地址、AW/W/B 或 AR/R 各通道握手周期和 DUT 输入输出；复现后将问题分成 TB 激励、VIP 参数、monitor 重建、golden 假设、DUT 行为、设计规格六类，再用针对性实验排除。最后新增定向回归、断言和覆盖 bin。
+ 
+第三篇  五年 DV 经验的面试准备
+17  两分钟项目介绍：数字与责任要真实
+模板：“我负责 [具体 IP/互联] 的 AXI[版本] 验证；接口有 [端口/位宽/ID/最大在途]。我独立完成 [monitor/scoreboard/参考模型/断言/覆盖]，使用 VIP 实现 [主动激励或响应]。重点验证 [最困难的协议边界与系统风险]。我定位过 [自己亲历的 bug，第一处错误波形]，修改后 [回归和覆盖证据]。签核按 [testplan、功能覆盖、代码覆盖、失败归因与豁免] 关闭。”方括号逐项用真实事实替换，不把示例冒充经历。
+18  高频追问：回答包含规则、例子、如何验证
+问：AW 与 W 谁先？W 先到从机该如何做？
+答：无固定先后；W 先到不违反协议。从机可缓存或用 WREADY 背压；不能导致两端相互等待死锁。覆盖三个先后关系和每通道独立背压，并检查 B 不早。
+问：VALID=1、READY=0 时可以撤 VALID 或换负载吗？
+答：不能，除复位外应保持 VALID 与所有相关 payload 稳定直到握手；SVA 按 stall 条件检查。
+问：AxLEN=15、AxSIZE=3 有多少 beat/字节？
+答：16 beat、每 beat 8B，名义 128B；若非对齐首拍，实际覆盖的不同 byte 地址范围与名义宽度要分开计算。还需检查总线宽度、burst 类型与 4KB。
+问：AXI4 写数据怎么关联 AWID？
+答：W 不带 ID，按该接口写地址事务接受顺序归属 W beat，WLAST 分隔事务；B 带 BID。monitor 同时缓存 AW 和 W 以处理 W 先到。
+问：同 ID 和不同 ID 返回顺序是什么？
+答：同 ID 同方向同目的端的排序范围内应保序；不同 ID 可以乱序，R 有 RID 可交织；B 有 BID 可重排。跨目标或读写跨方向要问清互联/系统规则。
+问：怎样验证 4KB 边界？
+答：INCR 根据 A、B、N 算 aligned+N*B−1；做刚好 0xFFF 与超出 0x1000 的定向测试。非法输入的 DUT 响应要求先看接口/系统规格。
+问：AXI4-Lite 一定只允许一个 outstanding 吗？
+答：单拍、无 ID，不能靠 ID 乱序匹配；接口能接受多少未完成请求由实现限制与顺序要求确定。不能把“不带 ID”说成“必然只收一个请求”。
+问：BRESP=EXOKAY 何时出现？
+答：exclusive write 成功的典型响应；独占读返回状态也需看目标支持和监视器建立情况。结合冲突场景检查写是否真正更新，不能只查响应编码。
+问：覆盖率 100% 还漏 bug 是谁的问题？
+答：先拆三种：真实状态没采到、bin 抽象漏时序维度、场景命中却无 checker。每种补对应采样、模型或检查，不能简单加一个容易命中的 bin。
+问：VIP 有 checker，为什么自己还写 scoreboard？
+答：VIP 查协议合法性，scoreboard 查具体系统承诺的数据、路由、寄存器副作用、错误后恢复；要明确 VIP 内建与本人实现的边界。
+问：设计说 timeout 是 testbench 问题，你怎么证伪？
+答：列出每个通道最近握手、响应端是否发过 VALID、READY 是否背压、agent responder 是否运行、VIP 是否误配；用第一错误边沿锁定因果链，而非只给尾部 timeout。
+19  三个训练案例：不得直接当亲身经验
+案例一，WREADY 随机拉低后出现 B timeout：W driver 错按 VALID 高电平计拍，提前发 WLAST。波形重建每个 WVALID&&WREADY 边沿后定位，修复驱动计数与 LAST checker，回归增加长背压。
+案例二，读响应按不同 ID 乱序时 golden mismatch：DUT 正常，scoreboard 用全局 FIFO 匹配；改 per-ID+port 队列，补同 ID 禁止超车、不同 ID 允许重排两类对照用例。
+案例三，多主同原始 ID 访问同一目标，B 返回错端口：比较入口 AWID、目标内部 ID、BID 与出口端口，证明 ID 映射丢失源位；补并发、多种返回顺序和上游 BREADY 背压。
+20  自检与复习顺序
+•	第一遍：闭卷画五通道与 AW/W/B、AR/R 握手时间线；写出四个可独立背压的位置。
+•	第二遍：手算 AxLEN/SIZE、FIXED/INCR/WRAP、非对齐地址、4KB 和 128bit lane。
+•	第三遍：说明同 ID 队列、不同 ID 乱序、W 无 ID 的写归属与多主 ID 映射。
+•	第四遍：用一个真实项目画激励→monitor→reference model→checker→coverage→签核的闭环。
+•	第五遍：整理两条自己真实定位过的 bug，每条能说出 seed、首次错误握手、责任、修复与防复发。
+最终表达：协议规则说准确，边界与实现能力分开；覆盖证明发生过，checker 证明结果正确，项目故事证明你亲手完成过。
